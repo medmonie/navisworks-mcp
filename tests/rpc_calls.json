@@ -1,0 +1,6 @@
+[
+ {"method": "create_timeliner_tasks", "params": {"dry_run": false, "write_strategy": "transaction", "tasks": [
+   {"name": "TX parent", "display_id": "TX1", "planned_start": "2027-01-04", "planned_end": "2027-02-26"},
+   {"name": "TX child", "display_id": "TX2", "set": "MCP P34/A 013057", "planned_start": "2027-01-04", "planned_end": "2027-01-29", "parent": "TX1"}]}},
+ {"method": "list_timeliner_tasks", "params": {"include_counts": true}}
+]

@@ -1,0 +1,70 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Optional machine-specific overrides (Navisworks install folder). Copy local.props.example to local.props. -->
+  <Import Project="local.props" Condition="Exists('local.props')" />
+
+  <!-- One source, built once per Navisworks release:
+           dotnet build -c Release -p:NavisworksYear=2027
+       The Navisworks .NET API is .NET Framework 4.8 / x64 for 2024-2027, and a binary only works within its own
+       major release, so each year is compiled against that year's DLLs (installed, else refs\<year>\).
+       No dependencies besides Navisworks and .NET Framework itself (JSON via System.Web.Extensions). -->
+  <PropertyGroup>
+    <TargetFramework>net48</TargetFramework>
+    <PlatformTarget>x64</PlatformTarget>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <LangVersion>7.3</LangVersion>
+    <AssemblyName>NavisworksMcpPlugin</AssemblyName>
+    <RootNamespace>NavisworksMcp</RootNamespace>
+    <Version>1.2.1</Version>
+    <Product>Navisworks MCP Bridge</Product>
+    <Company>Mohamed Ahmed Hamed</Company>
+    <Copyright>Copyright (c) 2026 Mohamed Ahmed Hamed</Copyright>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <OutputPath>bin\$(NavisworksYear)\</OutputPath>
+    <DefineConstants>$(DefineConstants);NAVISWORKS$(NavisworksYear)</DefineConstants>
+    <NoWarn>$(NoWarn);MSB3277;MSB3270;CS1701;CS1702</NoWarn>
+
+    <NavisworksDir Condition="'$(NavisworksDir)'=='' and Exists('C:\Program Files\Autodesk\Navisworks Manage $(NavisworksYear)\Autodesk.Navisworks.Api.dll')">C:\Program Files\Autodesk\Navisworks Manage $(NavisworksYear)\</NavisworksDir>
+    <NavisworksDir Condition="'$(NavisworksDir)'==''">$(MSBuildProjectDirectory)\..\refs\$(NavisworksYear)\</NavisworksDir>
+
+    <!-- Autodesk bundle series: 2025 = Nw22, 2026 = Nw23, 2027 = Nw24 -->
+    <NavisworksSeries Condition="'$(NavisworksYear)'=='2024'">21</NavisworksSeries>
+    <NavisworksSeries Condition="'$(NavisworksYear)'=='2025'">22</NavisworksSeries>
+    <NavisworksSeries Condition="'$(NavisworksYear)'=='2026'">23</NavisworksSeries>
+    <NavisworksSeries Condition="'$(NavisworksYear)'=='2027'">24</NavisworksSeries>
+    <BundleDir Condition="'$(BundleDir)'==''">$(APPDATA)\Autodesk\ApplicationPlugins\NavisworksMcp.bundle\</BundleDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Remove="obj\**;bin\**" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Lets the .NET SDK compile for .NET Framework 4.8 without Visual Studio (downloaded from nuget.org once). -->
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
+    <Reference Include="System.Windows.Forms" />
+    <Reference Include="System.Web.Extensions" />
+    <Reference Include="System.Drawing" />
+    <Reference Include="System.Data" />
+    <!-- Private=false: never copy Navisworks DLLs next to ours. -->
+    <Reference Include="Autodesk.Navisworks.Api"><HintPath>$(NavisworksDir)Autodesk.Navisworks.Api.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Autodesk.Navisworks.Clash"><HintPath>$(NavisworksDir)Autodesk.Navisworks.Clash.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Autodesk.Navisworks.Timeliner"><HintPath>$(NavisworksDir)Autodesk.Navisworks.Timeliner.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Autodesk.Navisworks.ComApi"><HintPath>$(NavisworksDir)Autodesk.Navisworks.ComApi.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Autodesk.Navisworks.Interop.ComApi"><HintPath>$(NavisworksDir)Autodesk.Navisworks.Interop.ComApi.dll</HintPath><Private>false</Private><EmbedInteropTypes>false</EmbedInteropTypes></Reference>
+  </ItemGroup>
+
+  <Target Name="CheckNavisworksDir" BeforeTargets="ResolveAssemblyReferences">
+    <Error Condition="!Exists('$(NavisworksDir)Autodesk.Navisworks.Api.dll')"
+           Text="Autodesk.Navisworks.Api.dll not found in '$(NavisworksDir)'. Install Navisworks Manage $(NavisworksYear), run build.bat once on a PC that has it (fills refs\$(NavisworksYear)), or set NavisworksDir in local.props." />
+    <Error Condition="'$(NavisworksSeries)'==''" Text="Unknown NavisworksYear '$(NavisworksYear)'." />
+  </Target>
+
+  <!-- Deploys to the per-user Autodesk bundle folder (no admin rights). Navisworks may stay open: the loaded DLL is
+       moved aside; restart Navisworks to load the new one. build_package.bat passes DeployPlugin=false. -->
+  <Target Name="DeployPlugin" AfterTargets="Build" Condition="'$(DeployPlugin)'!='false'">
+    <Exec Command="powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\..\tools\deploy_plugin.ps1&quot; -Dll &quot;$(TargetPath)&quot; -Bundle &quot;$(BundleDir).&quot; -Series $(NavisworksSeries) -Version $(Version)" />
+  </Target>
+
+</Project>

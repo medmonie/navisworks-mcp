@@ -1,0 +1,7 @@
+<Project>
+  <!-- Imported before the SDK: each Navisworks year gets its own obj folder, so builds never share restore files. -->
+  <PropertyGroup>
+    <NavisworksYear Condition="'$(NavisworksYear)'==''">2027</NavisworksYear>
+    <BaseIntermediateOutputPath>obj\$(NavisworksYear)\</BaseIntermediateOutputPath>
+  </PropertyGroup>
+</Project>

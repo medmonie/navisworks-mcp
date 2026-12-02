@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# .NET build output
+bin/
+obj/
+*.user
+*.old*
+plugin/local.props
+
+# Packaging output
+dist/
+build/
+*.spec
+*.zip
+plugin/prebuilt/
+
+# Local logs and test results
+package_build.txt
+install_result.txt
+build_result.txt
+setup_result.txt
+publish_result.txt
+release_result.txt
+tools/commit_message.txt
+tests/results/
+
+# Machine-specific client configs (written by setup_server.bat / tools/write_client_configs.py)
+claude_config_snippet.json
+codex_config_snippet.toml
+
+# Autodesk reference DLLs: never committed (licensed; the build uses the local Navisworks install)
+refs/
+*.dll

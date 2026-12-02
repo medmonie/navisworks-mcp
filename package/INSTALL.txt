@@ -1,0 +1,29 @@
+Navisworks MCP bridge - quick install (Navisworks Manage 2027; 2025/2026 when included in the package)
+
+Needed on this PC: Autodesk Navisworks Manage, and an MCP client (Claude Desktop, ChatGPT desktop or Codex).
+Nothing else: the package includes the MCP server as one exe. Python and the .NET SDK are only for building from source.
+
+1. Close Navisworks, and quit Claude Desktop completely (tray icon > Quit). install.bat stops while either is open.
+2. Unzip NavisworksMcp.zip and double-click install.bat as the Windows user who runs Navisworks (no "Run as
+   administrator": it needs no admin rights). It
+   - installs the plugin bundle: %APPDATA%\Autodesk\ApplicationPlugins\NavisworksMcp.bundle\
+   - installs the server: %LOCALAPPDATA%\NavisworksMcpBridge\navisworks-mcp-server.exe
+   - adds "navisworks" to Claude Desktop (every claude_desktop_config.json it uses) and Codex / ChatGPT desktop
+     (~/.codex/config.toml), keeping your other servers (revit, civil3d ...); each file is backed up first.
+3. Start Claude Desktop again.
+4. Start Navisworks Manage and open a model. The bridge starts by itself on 127.0.0.1:48027 (Tool add-ins tab >
+   MCP Bridge shows its status and can stop / start it).
+5. Ask: "Ping Navisworks and tell me which model is open."
+
+By hand (if install.bat could not change a client's settings; snippets are saved next to the server):
+  Claude Desktop (Settings > Developer > Edit Config), inside "mcpServers":
+    "navisworks": { "command": "C:\\Users\\<you>\\AppData\\Local\\NavisworksMcpBridge\\navisworks-mcp-server.exe" }
+  Codex / ChatGPT desktop (~/.codex/config.toml): the lines in codex_mcp_config_snippet.toml next to the server.
+
+Safety
+- The bridge only listens on 127.0.0.1 and needs the token in %LOCALAPPDATA%\NavisworksMcp\config.json.
+- Changes to clash results, groups, tests and sets run as a dry run first; applying needs your confirmation.
+- Nothing is saved to your NWF/NWD unless you save it.
+
+Updating: close Navisworks and the MCP client, run the new install.bat, then start both again.
+Uninstall: run uninstall.bat. Log of the last install: install_result.txt next to install.bat.

@@ -1,0 +1,7 @@
+<Project>
+  <!-- Copy to local.props (same folder) only if Navisworks is NOT installed in the default location.
+       The value is the folder holding Autodesk.Navisworks.Api.dll, ending in a backslash. -->
+  <PropertyGroup>
+    <!-- <NavisworksDir>D:\Autodesk\Navisworks Manage $(NavisworksYear)\</NavisworksDir> -->
+  </PropertyGroup>
+</Project>
