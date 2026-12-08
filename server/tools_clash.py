@@ -2,23 +2,22 @@
 
 from __future__ import annotations
 
+import base64
+import shutil
+import tempfile
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field
 
+from paths import check_path
 from report import default_report_dir, write_reports
 from app import (
-    DOC_ADDITIVE, DOC_DESTRUCTIVE, READ_ONLY, ClashStatus, ConditionGroups, PropertyFilter, _dump, _groups, bridge, mcp,
+    DOC_ADDITIVE, DOC_DESTRUCTIVE, READ_ONLY, ClashStatus, Condition, ConditionGroups, PropertyFilter, PropertyRef, _dump,
+    _groups, _targets, bridge, mcp,
 )
 
 ClashTestType = Literal["hard", "hard_conservative", "clearance", "duplicate"]
-
-
-class PropertyRef(BaseModel):
-    category: str
-    property: str
-    match_by: Literal["display_name", "internal_name"] = "display_name"
 
 
 class ClashSide(BaseModel):
@@ -28,7 +27,7 @@ class ClashSide(BaseModel):
     item_ids: list[str] | None = None
     instance_guids: list[str] | None = None
     filter: PropertyFilter | None = None
-    condition_groups: list[list[dict[str, Any]]] | None = Field(None, description="OR of AND-groups of {category, property, operator, value}.")
+    condition_groups: list[list[Condition]] | None = Field(None, description="OR of AND-groups of {category, property, operator, value}.")
 
 
 class GroupProperty(BaseModel):
@@ -48,10 +47,39 @@ def _set_ref(guid: str | None, path: str | None, name: str | None) -> dict[str, 
 
 # ======================================================================== search & sets
 
+REPORT_PAGE = 2000
+MAX_REPORT_PAGES = 200
+
+
+def _load_images(page: dict[str, Any]) -> None:
+    """Read snapshot files the plugin wrote to %TEMP%\\NavisworksMcp\\report-* into the rows, then delete them."""
+    folder = page.pop("image_folder", None)
+    if not isinstance(folder, str):
+        return
+    root = (Path(tempfile.gettempdir()) / "NavisworksMcp").resolve()
+    fdir: Path | None = None
+    try:
+        fdir = Path(folder).resolve()
+        if fdir.parent != root or not fdir.name.startswith("report-"):
+            return
+        for row in page.get("results") or []:
+            f = row.pop("image_file", None)
+            if isinstance(f, str):
+                fp = Path(f).resolve()
+                if fp.parent == fdir:
+                    try:
+                        row["image_base64"] = base64.b64encode(fp.read_bytes()).decode("ascii")
+                    except OSError as exc:
+                        page["image_error"] = page.get("image_error") or f"Could not read snapshot file: {exc}"
+    finally:
+        if fdir is not None and fdir.parent == root and fdir.name.startswith("report-"):
+            shutil.rmtree(fdir, ignore_errors=True)
+
+
 @mcp.tool(annotations=READ_ONLY)
 async def find_items(
     condition_groups: ConditionGroups = None,
-    conditions: Annotated[list[dict[str, Any]] | None, Field(description="Shortcut for a single AND-group.")] = None,
+    conditions: Annotated[list[Condition] | None, Field(description="Shortcut for a single AND-group.")] = None,
     scope_item_id: str | None = None,
     geometry_only: bool = False,
     prune_below_match: Annotated[bool, Field(description="Return the top-most match only (Navisworks default). Ignored with geometry_only.")] = True,
@@ -63,7 +91,8 @@ async def find_items(
     """Multi-condition search: OR between groups, AND inside each group. E.g. walls on Level 3 OR
     any element with 'Fire Rating' missing. Paginated."""
     return await bridge.call("find_items", {
-        "condition_groups": _groups(condition_groups), "conditions": conditions, "scope_item_id": scope_item_id,
+        "condition_groups": _groups(condition_groups), "conditions": [c.model_dump(exclude_none=True) for c in conditions] if conditions else None,
+        "scope_item_id": scope_item_id,
         "geometry_only": geometry_only, "prune_below_match": prune_below_match,
         "return_properties": [p.model_dump() for p in return_properties] if return_properties else None,
         "offset": offset, "limit": limit, "include_paths": include_paths,
@@ -81,16 +110,16 @@ async def create_selection_set(
     folder: str | None = None,
     create_folder: bool = True,
     dry_run: bool = False,
+    max_targets: Annotated[int | None, Field(ge=1, le=5_000_000, description="Override the target count cap (default 200,000).")] = None,
 ) -> dict[str, Any]:
     """Save a static selection set (fixed list of items) in the Sets window. Never overwrites."""
     return await bridge.call("create_selection_set", {
-        "name": name, "item_ids": item_ids, "instance_guids": instance_guids, "filter": _dump(filter),
-        "condition_groups": _groups(condition_groups), "use_current_selection": use_current_selection or None,
-        "folder": folder, "create_folder": create_folder, "dry_run": dry_run,
+        "name": name, **_targets(item_ids, instance_guids, filter, condition_groups, use_current_selection),
+        "folder": folder, "create_folder": create_folder, "dry_run": dry_run, "max_targets": max_targets,
     })
 
 
-@mcp.tool(annotations=DOC_ADDITIVE)
+@mcp.tool(annotations=DOC_DESTRUCTIVE)
 async def rename_set(
     new_name: str,
     guid: str | None = None,
@@ -101,7 +130,7 @@ async def rename_set(
     return await bridge.call("rename_set", {**_set_ref(guid, path, name), "new_name": new_name})
 
 
-@mcp.tool(annotations=DOC_ADDITIVE)
+@mcp.tool(annotations=DOC_DESTRUCTIVE)
 async def move_set(
     target_folder: Annotated[str | None, Field(description="Destination folder path; omit for the top level.")] = None,
     guid: str | None = None,
@@ -233,20 +262,48 @@ async def export_clash_report(
     image_mode: Annotated[Literal["framed", "native"], Field(
         description="framed: section box + zoom on the two items, Item 1 red / Item 2 green (default). native: Clash Detective's own result image.")] = "framed",
     max_images: Annotated[int, Field(ge=0, le=200)] = 30,
+    image_width: Annotated[int, Field(ge=200, le=1600, description="Snapshot width in pixels.")] = 800,
+    image_height: Annotated[int, Field(ge=150, le=1200, description="Snapshot height in pixels.")] = 500,
     max_results: Annotated[int, Field(ge=1, le=20000)] = 2000,
     output_dir: Annotated[str | None, Field(description="Folder for the files; default Documents\\NavisworksMcp\\reports.")] = None,
 ) -> dict[str, Any]:
     """Write an HTML report (with snapshots) and/or CSV for one clash test to disk and return the file paths.
     Each clash names the Revit/IFC element behind its geometry (type, category, element ID, source file).
-    The user's view, sectioning and colours are restored afterwards."""
-    res = await bridge.call("get_clash_report_data", {
-        "test_name": test_name, "test_guid": test_guid, "statuses": statuses, "include_images": include_images,
-        "max_images": max_images, "max_results": max_results, "image_mode": image_mode,
-    }, long_running=True)
-    if not res.get("ok"):
-        return res
-    data = res["result"]
-    out = Path(output_dir) if output_dir else default_report_dir()
+    The user's view, sectioning and colours are restored afterwards; temporary colour/transparency overrides the user
+    had put on the clashing items themselves are reset (Navisworks cannot read them back to restore)."""
+    # Rows come in pages and snapshots as temp files, so no single reply carries thousands of rows and
+    # hundreds of base64 images (audit M14). Only the first page captures images (max_images <= 200).
+    data: dict[str, Any] | None = None
+    offset = 0
+    for _ in range(MAX_REPORT_PAGES):
+        res = await bridge.call("get_clash_report_data", {
+            "test_name": test_name, "test_guid": test_guid, "statuses": statuses,
+            "include_images": include_images and offset == 0, "max_images": max_images, "max_results": max_results,
+            "image_width": image_width, "image_height": image_height,
+            "image_mode": image_mode, "image_output": "files", "offset": offset, "limit": REPORT_PAGE,
+        }, long_running=True)
+        if not res.get("ok"):
+            return res
+        page = res.get("result") or {}
+        _load_images(page)
+        page_rows = page.get("results") or []
+        if data is None:
+            data = page
+            data["results"] = list(page_rows)
+        else:
+            data["results"].extend(page_rows)
+        offset += len(page_rows)
+        if not page.get("has_more") or not page_rows or offset >= max_results:
+            break
+    if data is None:
+        return {"ok": False, "code": "BRIDGE_ERROR", "error": "The bridge returned no report data."}
+    data["result_count"] = len(data.get("results") or [])
+    if output_dir:
+        out, denied = await check_path(bridge, output_dir, "export_clash_report output_dir")
+        if denied:
+            return denied
+    else:
+        out = default_report_dir()
     try:
         paths = write_reports(data, list(formats), out)
     except OSError as exc:

@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using Autodesk.Navisworks.Api;
@@ -32,16 +33,11 @@ namespace NavisworksMcp.Handlers
             if (setRef != null)
             {
                 var entries = ViewpointHandlers.Flatten(SavedItemOps.Top(doc.SelectionSets)).Where(e => e.Item is SelectionSet).ToList();
-                var hit = entries.FirstOrDefault(e => string.Equals(e.Path, setRef.Trim('/'), StringComparison.OrdinalIgnoreCase))
-                          ?? entries.FirstOrDefault(e => string.Equals(e.Item.Guid.ToString(), setRef, StringComparison.OrdinalIgnoreCase));
-                if (hit == null)
-                {
-                    var byName = entries.Where(e => string.Equals(e.Item.DisplayName, setRef, StringComparison.OrdinalIgnoreCase)).ToList();
-                    if (byName.Count > 1)
-                        throw new RpcException("AMBIGUOUS", label + ": " + byName.Count + " sets are named '" + setRef + "'.",
-                            "Use the full path: " + string.Join(" | ", byName.Take(10).Select(b => b.Path)));
-                    hit = byName.FirstOrDefault();
-                }
+                List<ViewpointHandlers.SavedEntry> ambiguous;
+                var hit = ViewpointHandlers.FindSet(entries, setRef, out ambiguous);
+                if (ambiguous != null)
+                    throw new RpcException("AMBIGUOUS", label + ": " + ambiguous.Count + " sets are named '" + setRef + "'.",
+                        "Use the full path: " + string.Join(" | ", ambiguous.Take(10).Select(b => b.Path)));
                 if (hit == null)
                     throw new RpcException("NOT_FOUND", label + ": no selection/search set '" + setRef + "'.", "Use list_selection_sets.");
                 var set = (SelectionSet)hit.Item;
@@ -84,9 +80,9 @@ namespace NavisworksMcp.Handlers
             return doc.GetClash().TestsData.Value.TestsRoot;
         }
 
-        private static Assignee CurrentUser()
+        private static string CurrentUser()
         {
-            return new Assignee(Environment.UserName);
+            return Environment.UserName;
         }
 
         private static DocumentClashTests Tests(Document doc)
@@ -163,7 +159,12 @@ namespace NavisworksMcp.Handlers
             var type = p.Str("test_type");
             if (type != null) { copy.TestType = (ClashTestType)Late.EnumValue(typeof(ClashTestType), type); changes.Add("type → " + type); }
             var tol = p.Dbl("tolerance");
-            if (tol.HasValue) { copy.Tolerance = tol.Value; changes.Add("tolerance → " + tol.Value); }
+            if (tol.HasValue)
+            {
+                if (tol.Value < 0) throw new RpcException("INVALID_PARAMS", "tolerance must be >= 0.");
+                copy.Tolerance = tol.Value;
+                changes.Add("tolerance → " + tol.Value);
+            }
             bool link = p.Bool("link_sets", true);
             if (p.Has("selection_a")) changes.Add("selection A → " + ApplySide(doc, copy.SelectionA, ResolveSide(doc, index, p.Obj("selection_a"), "selection_a"), link));
             if (p.Has("selection_b")) changes.Add("selection B → " + ApplySide(doc, copy.SelectionB, ResolveSide(doc, index, p.Obj("selection_b"), "selection_b"), link));
@@ -199,7 +200,7 @@ namespace NavisworksMcp.Handlers
             var rows = ClashHandlers.Flatten(test);
             var guids = new HashSet<string>(p.StrList("result_guids"), StringComparer.OrdinalIgnoreCase);
             var names = new HashSet<string>(p.StrList("result_names"), StringComparer.OrdinalIgnoreCase);
-            var statuses = new HashSet<string>(p.StrList("statuses").Select(s => s.ToLowerInvariant()));
+            var statuses = ClashHandlers.ParseStatuses(p);
             var group = p.Str("group");
             explicitSelection = guids.Count > 0 || names.Count > 0 || statuses.Count > 0 || group != null;
 
@@ -246,7 +247,7 @@ namespace NavisworksMcp.Handlers
                 { "sample", rows.Take(20).Select(r => (object)new Dictionary<string, object>
                     { { "name", r.Result.DisplayName }, { "guid", r.Result.Guid.ToString() }, { "status", r.Result.Status.ToString().ToLowerInvariant() }, { "group", r.Group } }).ToList() }
             };
-            if (p.Bool("dry_run", false)) { preview["dry_run"] = true; return preview; }
+            if (p.Bool("dry_run", true)) { preview["dry_run"] = true; return preview; }
             if (!p.Bool("confirm", false))
                 throw new RpcException("CONFIRMATION_REQUIRED", "This would change " + rows.Count + " clash results in '" + test.DisplayName + "'.",
                     "Show the user the dry_run preview, get confirmation, then call again with confirm=true.");
@@ -259,7 +260,9 @@ namespace NavisworksMcp.Handlers
             Action<string, Action<ClashResult>> pass = (field, edit) =>
             {
                 // Re-read live results before each field: edits replace the stored result objects.
-                var live = ClashHandlers.Flatten(Refetch(doc, test.Guid)).ToDictionary(r => r.Result.Guid, r => r.Result);
+                var live = new Dictionary<Guid, ClashResult>();
+                foreach (var row in ClashHandlers.Flatten(Refetch(doc, test.Guid)))
+                    if (!live.ContainsKey(row.Result.Guid)) live[row.Result.Guid] = row.Result;
                 int n = 0;
                 foreach (var g in guids)
                 {
@@ -280,18 +283,32 @@ namespace NavisworksMcp.Handlers
             };
 
             var me = CurrentUser();
-            if (statusValue != null) pass("status", r => td.TestsEditResultStatus(r, (ClashResultStatus)statusValue, me));
-            if (assignTo != null) pass("assigned_to", r => td.TestsEditResultAssignedTo(r, assignTo.Length == 0 ? new Assignee() : new Assignee(assignTo)));
-            if (description != null) pass("description", r => td.TestsEditResultDescription(r, description));
-            if (comment != null) pass("comment", r =>
+            // One document transaction for the whole bulk edit: one undo step in Navisworks, and open windows are
+            // notified once. Navisworks has no rollback, so Commit runs in finally (audit M8).
+            using (var tx = doc.BeginTransaction("MCP: update clash results"))
             {
-                var col = new CommentCollection(r.Comments);
-                col.Add(new Comment(comment, CommentStatus.New, me));
-                td.TestsEditResultComments(r, col);
-            });
+                try
+                {
+                    if (statusValue != null) pass("status", r => Compat.EditStatus(td, r, (ClashResultStatus)statusValue, me));
+                    if (assignTo != null) pass("assigned_to", r => Compat.EditAssignedTo(td, r, assignTo));
+                    if (description != null) pass("description", r => td.TestsEditResultDescription(r, description));
+                    if (comment != null) pass("comment", r =>
+                    {
+                        var col = new CommentCollection(r.Comments);
+                        col.Add(Compat.NewComment(comment, CommentStatus.New, me));
+                        td.TestsEditResultComments(r, col);
+                    });
+                }
+                finally { tx.Commit(); }
+            }
 
             preview["applied"] = applied;
-            if (errors.Count > 0) preview["errors"] = errors.Distinct().ToList();
+            if (errors.Count > 0)
+            {
+                preview["errors"] = errors.Distinct().ToList();
+                preview["partial_write"] = true;
+                preview["hint"] = "Some results were changed before the error (see 'applied'); one Ctrl+Z in Navisworks undoes the whole edit.";
+            }
             preview["test_after"] = ClashHandlers.TestSummary(Refetch(doc, test.Guid));
             return preview;
         }
@@ -340,7 +357,7 @@ namespace NavisworksMcp.Handlers
                 { "group_count", buckets.Count }, { "ungrouped", loose.Count },
                 { "groups", buckets.Take(200).Select(kv => (object)new Dictionary<string, object> { { "name", kv.Key }, { "count", kv.Value.Count } }).ToList() }
             };
-            if (p.Bool("dry_run", false)) { preview["dry_run"] = true; return preview; }
+            if (p.Bool("dry_run", true)) { preview["dry_run"] = true; return preview; }
             if (!p.Bool("confirm", false))
                 throw new RpcException("CONFIRMATION_REQUIRED",
                     "Regrouping replaces the existing groups of '" + test.DisplayName + "' (statuses, assignees and comments are kept).",
@@ -389,7 +406,7 @@ namespace NavisworksMcp.Handlers
                 case "item1_model": return ModelName(doc, r.Item1);
                 case "item2_model": return ModelName(doc, r.Item2);
                 case "status": return r.Status.ToString();
-                case "assigned_to": return ClashHandlers.Who(r.AssignedTo);
+                case "assigned_to": return Compat.AssignedTo(r);
                 case "property":
                 {
                     var item = (prop.Str("side", "item1") ?? "item1").ToLowerInvariant() == "item2" ? r.Item2 : r.Item1;
@@ -408,17 +425,27 @@ namespace NavisworksMcp.Handlers
         /// <summary>Metres per document unit, for minimum framing sizes.</summary>
         private static double MetresPerUnit(Document doc)
         {
-            switch (doc.Units.ToString())
+            var m = MetresPerUnit(doc.Units.ToString());
+            return m > 0 ? m : 1.0;
+        }
+
+        /// <summary>Metres per unit for a Units enum name (any case); 0 when the name is not a known linear unit.</summary>
+        internal static double MetresPerUnit(string unitsName)
+        {
+            switch ((unitsName ?? "").Trim().ToLowerInvariant())
             {
-                case "Millimeters": return 0.001;
-                case "Centimeters": return 0.01;
-                case "Meters": return 1.0;
-                case "Kilometers": return 1000.0;
-                case "Inches": return 0.0254;
-                case "Feet": return 0.3048;
-                case "Yards": return 0.9144;
-                case "Miles": return 1609.344;
-                default: return 1.0;
+                case "micrometers": return 0.000001;
+                case "millimeters": return 0.001;
+                case "centimeters": return 0.01;
+                case "meters": return 1.0;
+                case "kilometers": return 1000.0;
+                case "microinches": return 0.0000000254;
+                case "mils": return 0.0000254;
+                case "inches": return 0.0254;
+                case "feet": return 0.3048;
+                case "yards": return 0.9144;
+                case "miles": return 1609.344;
+                default: return 0.0;
             }
         }
 
@@ -470,12 +497,20 @@ namespace NavisworksMcp.Handlers
                     box = Nw.Pad(box, 40, minPad);
                     try
                     {
-                        view.TrySetClippingPlanes(SectionBoxJson(box));
+                        view.TrySetClippingPlanes(ViewHandlers.BoxJson(box));
                         ViewHandlers.ZoomTo(doc, Nw.Pad(box, 5));
                         if (r.Item1 != null) doc.Models.OverrideTemporaryColor(new[] { r.Item1 }, red);
                         if (r.Item2 != null) doc.Models.OverrideTemporaryColor(new[] { r.Item2 }, green);
                         var bmp = view.GenerateImage(ImageGenerationStyle.Scene, w, h, true);
-                        doc.Models.ResetTemporaryMaterials(items);
+                        try
+                        {
+                            doc.Models.ResetTemporaryMaterials(items);
+                        }
+                        catch
+                        {
+                            if (bmp != null) bmp.Dispose();
+                            throw;
+                        }
                         if (bmp == null) continue;
                         string mime;
                         output[i]["image_base64"] = ViewHandlers.Encode(bmp, "jpeg", 80, out mime);
@@ -496,19 +531,11 @@ namespace NavisworksMcp.Handlers
                 try
                 {
                     if (!string.IsNullOrEmpty(savedClip)) view.TrySetClippingPlanes(savedClip);
-                    else view.TrySetClippingPlanes("{\"Type\":\"ClipPlaneSet\",\"Version\":1,\"Enabled\":false}");
+                    else view.TrySetClippingPlanes(ViewHandlers.ClippingOffJson);
                 }
                 catch { }
             }
             return captured;
-        }
-
-        private static string SectionBoxJson(BoundingBox3D b)
-        {
-            Func<double, string> f = v => v.ToString("R", System.Globalization.CultureInfo.InvariantCulture);
-            return "{\"Type\":\"ClipPlaneSet\",\"Version\":1,\"OrientedBox\":{\"Type\":\"OrientedBox3D\",\"Version\":1,\"Box\":[[" +
-                   f(b.Min.X) + "," + f(b.Min.Y) + "," + f(b.Min.Z) + "],[" + f(b.Max.X) + "," + f(b.Max.Y) + "," + f(b.Max.Z) +
-                   "]],\"Rotation\":[0,0,0]},\"Enabled\":true,\"Mode\":\"Box\"}";
         }
 
         private static string ModelName(Document doc, ModelItem item)
@@ -523,6 +550,28 @@ namespace NavisworksMcp.Handlers
 
         // ================================================================== report data (+ snapshots)
 
+        /// <summary>
+        /// Moves snapshots out of the reply into %TEMP%\NavisworksMcp\report-*\ (audit M14): rows keep "image_file"
+        /// instead of a base64 string. The MCP server reads them into the report and deletes the folder.
+        /// </summary>
+        private static string ImagesToFiles(List<Dictionary<string, object>> output)
+        {
+            var dir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "NavisworksMcp", "report-" + Guid.NewGuid().ToString("N"));
+            System.IO.Directory.CreateDirectory(dir);
+            int n = 0;
+            foreach (var row in output)
+            {
+                object b64;
+                if (!row.TryGetValue("image_base64", out b64) || !(b64 is string)) continue;
+                var ext = string.Equals(row.ContainsKey("image_mime") ? row["image_mime"] as string : null, "image/png", StringComparison.OrdinalIgnoreCase) ? ".png" : ".jpg";
+                var file = System.IO.Path.Combine(dir, "clash_" + (n++).ToString("D4", CultureInfo.InvariantCulture) + ext);
+                System.IO.File.WriteAllBytes(file, Convert.FromBase64String((string)b64));
+                row.Remove("image_base64");
+                row["image_file"] = file;
+            }
+            return dir;
+        }
+
         [MethodImpl(MethodImplOptions.NoInlining)]
         public static object ClashReportData(Params p)
         {
@@ -530,16 +579,23 @@ namespace NavisworksMcp.Handlers
             var index = new ItemIndex(doc);
             var test = ClashHandlers.FindTest(doc.GetClash(), p);
             int maxResults = p.Int("max_results", 2000, 1, 20000);
+            int offset = p.Int("offset", 0, 0, int.MaxValue);
+            int pageSize = p.Int("limit", 20000, 1, 20000);
+            bool toFiles = string.Equals(p.Str("image_output"), "files", StringComparison.OrdinalIgnoreCase);
             bool images = p.Bool("include_images", true);
             int maxImages = p.Int("max_images", 30, 0, 200);
             int w = p.Int("image_width", 800, 200, 1600);
             int h = p.Int("image_height", 500, 150, 1200);
-            var statuses = new HashSet<string>(p.StrList("statuses").Select(s => s.ToLowerInvariant()));
+            var statuses = ClashHandlers.ParseStatuses(p);
 
             var rows = ClashHandlers.Flatten(test);
             if (statuses.Count > 0) rows = rows.Where(r => statuses.Contains(r.Result.Status.ToString().ToLowerInvariant())).ToList();
             bool truncated = rows.Count > maxResults;
             rows = rows.Take(maxResults).ToList();
+            int total = rows.Count;
+            // Paging (audit M14): rows offset..offset+limit; snapshots only for the first max_images rows overall.
+            rows = rows.Skip(offset).Take(pageSize).ToList();
+            maxImages = Math.Max(0, maxImages - offset);
 
             var grid = new GridLocator(doc);
             var output = rows.Select(r => ClashHandlers.BuildRow(r, index, grid, true)).ToList();
@@ -569,9 +625,14 @@ namespace NavisworksMcp.Handlers
                 else
                     captured = CaptureFramed(doc, rows, output, maxImages, w, h, out imageError);
             }
+            string imageFolder = toFiles && captured > 0 ? ImagesToFiles(output) : null;
             return new Dictionary<string, object>
             {
                 { "test", ClashHandlers.TestSummary(test) },
+                { "total_results", total },
+                { "offset", offset },
+                { "has_more", offset + output.Count < total },
+                { "image_folder", imageFolder },
                 { "document", doc.Title },
                 { "document_units", doc.Units.ToString() },
                 { "generated", DateTime.Now.ToString("yyyy-MM-dd HH:mm") },

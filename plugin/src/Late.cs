@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.ExceptionServices;
 
 namespace NavisworksMcp
 {
@@ -18,36 +19,17 @@ namespace NavisworksMcp
         public static object Get(object target, string property)
         {
             if (target == null) return null;
-            try
+            PropertyInfo pi;
+            try { pi = target.GetType().GetProperty(property, Inst); }
+            catch (AmbiguousMatchException) { return null; }
+            if (pi == null || pi.GetIndexParameters().Length > 0) return null;
+            try { return pi.GetValue(target, null); }
+            catch (TargetInvocationException tie)
             {
-                var pi = target.GetType().GetProperty(property, Inst);
-                return pi != null ? pi.GetValue(target, null) : null;
-            }
-            catch
-            {
+                // The member exists but failed (e.g. no document part yet): "not available", like a missing member.
+                Log.Write("Late.Get " + target.GetType().Name + "." + property + ": " + (tie.InnerException ?? tie).Message);
                 return null;
             }
-        }
-
-        public static bool Has(object target, string method, int argCount)
-        {
-            return target != null && target.GetType().GetMethods(Inst).Any(m => m.Name == method && m.GetParameters().Length == argCount);
-        }
-
-        public static void Set(object target, string property, object value)
-        {
-            var pi = target.GetType().GetProperty(property, Inst);
-            if (pi == null || !pi.CanWrite)
-                throw Unsupported(target.GetType(), property);
-            pi.SetValue(target, Coerce(value, pi.PropertyType), null);
-        }
-
-        /// <summary>Calls the first public overload whose parameter count and types accept the arguments.</summary>
-        public static object Call(object target, string method, params object[] args)
-        {
-            object result;
-            if (TryCall(target, method, out result, args)) return result;
-            throw Unsupported(target.GetType(), method + "(" + args.Length + " args)");
         }
 
         public static bool TryCall(object target, string method, out object result, params object[] args)
@@ -77,25 +59,12 @@ namespace NavisworksMcp
                 }
                 catch (TargetInvocationException tie)
                 {
-                    if (tie.InnerException != null) throw tie.InnerException;
+                    // Rethrow the API's own exception with its original stack trace (audit L9).
+                    if (tie.InnerException != null) ExceptionDispatchInfo.Capture(tie.InnerException).Throw();
                     throw;
                 }
             }
             return false;
-        }
-
-        public static object New(Type type, params object[] args)
-        {
-            foreach (var c in type.GetConstructors())
-            {
-                var ps = c.GetParameters();
-                if (ps.Length != args.Length) continue;
-                bool ok = true;
-                for (int i = 0; i < ps.Length && ok; i++)
-                    ok = args[i] == null ? !ps[i].ParameterType.IsValueType : ps[i].ParameterType.IsInstanceOfType(args[i]);
-                if (ok) return c.Invoke(args);
-            }
-            return null;
         }
 
         public static Type FindType(string fullName)
@@ -117,11 +86,6 @@ namespace NavisworksMcp
                 if (Normalize(n) == wanted) return Enum.Parse(enumType, n);
             throw new RpcException("INVALID_PARAMS", "'" + name + "' is not a valid " + enumType.Name + ".",
                 "Use one of: " + string.Join(", ", Enum.GetNames(enumType)));
-        }
-
-        public static string[] EnumNames(Type enumType)
-        {
-            return Enum.GetNames(enumType);
         }
 
         private static string Normalize(string s)
@@ -150,13 +114,6 @@ namespace NavisworksMcp
             return new RpcException("UNSUPPORTED",
                 "This Navisworks release does not expose " + type.Name + "." + member + ".",
                 "Run probe_api to see which API members this installation supports, and report it so the plugin can be adapted.");
-        }
-
-        public static IEnumerable<object> Enumerate(object collection)
-        {
-            var e = collection as System.Collections.IEnumerable;
-            if (e == null) yield break;
-            foreach (var x in e) yield return x;
         }
     }
 }

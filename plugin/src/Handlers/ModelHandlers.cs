@@ -141,7 +141,7 @@ namespace NavisworksMcp.Handlers
             int limit = p.Int("limit", 50, 1, 500);
             bool includePaths = p.Bool("include_paths", true);
             var show = p.ObjList("return_properties").Take(10)
-                .Select(x => new[] { x.RequireStr("category"), x.RequireStr("property") }).ToList();
+                .Select(x => new[] { x.RequireStr("category"), x.RequireStr("property"), x.Str("match_by", "display_name") ?? "" }).ToList();
 
             var matches = Nw.FindGroups(doc, index, groups, scope, geometryOnly, p.Bool("prune_below_match", true));
             var items = new List<object>();
@@ -153,7 +153,7 @@ namespace NavisworksMcp.Handlers
                     var values = new Dictionary<string, object>();
                     foreach (var cp in show)
                     {
-                        var prop = Nw.FindProperty(matches[i], cp[0], cp[1], false);
+                        var prop = Nw.FindProperty(matches[i], cp[0], cp[1], cp[2] == "internal_name");
                         values[cp[0] + " > " + cp[1]] = prop != null ? Nw.Truncate(Nw.Display(prop.Value), 300) : null;
                     }
                     s["properties"] = values;

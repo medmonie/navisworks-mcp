@@ -29,6 +29,7 @@ namespace NavisworksMcp
 
         private static Control _marshal;
         private static int _uiThreadId;
+        private static int _executing;   // UI thread only: > 0 while a request's handler is running
         private static IntPtr _mainHwnd = IntPtr.Zero;
 
         public static bool IsReady
@@ -100,14 +101,16 @@ namespace NavisworksMcp
             }
             catch (Exception ex)
             {
+                item.Done.Dispose();
                 throw new RpcException("BRIDGE_NOT_READY", "Could not post work to the Navisworks UI thread: " + ex.Message,
                     "Navisworks may be shutting down.");
             }
 
-            if (!item.Done.WaitOne(timeoutMs))
+            if (!item.Done.Wait(timeoutMs))
             {
                 if (item.TryAbandon())
                 {
+                    item.Done.Dispose();   // Run will see Abandoned and never touch Done
                     if (IsModalDialogOpen())
                         throw new RpcException("MODAL_DIALOG_OPEN",
                             "A modal dialog is open in Navisworks, so the request was not executed.",
@@ -116,11 +119,13 @@ namespace NavisworksMcp
                         "Navisworks did not pick up the request within " + timeoutMs + " ms; it was cancelled and NOT executed.",
                         "Navisworks is busy (loading, rendering, running a clash test). Wait and retry, or raise uiTimeoutMs in config.json.");
                 }
+                item.Release();   // Run disposes Done when it finishes
                 throw new RpcException("OPERATION_STILL_RUNNING",
                     "The request started inside Navisworks but did not finish within " + timeoutMs + " ms.",
                     "It is still running in Navisworks. Do not repeat it; check state with get_session_status / get_clash_tests in a while.");
             }
 
+            item.Release();
             if (item.Error != null)
             {
                 var rpc = item.Error as RpcException;
@@ -137,7 +142,13 @@ namespace NavisworksMcp
             private readonly bool _allowWhenModal;
             private int _state = Pending;
 
-            public readonly ManualResetEvent Done = new ManualResetEvent(false);
+            public readonly ManualResetEventSlim Done = new ManualResetEventSlim(false);
+            private int _released;   // the caller and Run each call Release once; the second one disposes (audit L10)
+
+            public void Release()
+            {
+                if (Interlocked.Exchange(ref _released, 1) == 1) Done.Dispose();
+            }
             public T Result;
             public Exception Error;
 
@@ -161,7 +172,15 @@ namespace NavisworksMcp
                         throw new RpcException("MODAL_DIALOG_OPEN",
                             "A modal dialog is open in Navisworks, so the request was not executed.",
                             "Ask the user to close the open dialog in Navisworks, then retry.");
-                    Result = _fn();
+                    // A long API call (clash run, save, load) may pump the message loop, and a queued request would
+                    // then start INSIDE the running one. The Navisworks API is not re-entrant: refuse instead.
+                    if (_executing > 0)
+                        throw new RpcException("NAVISWORKS_BUSY",
+                            "Navisworks is still executing an earlier request, so this one was not executed.",
+                            "Wait for the earlier call to finish, then retry. Nothing was changed by this call.");
+                    _executing++;
+                    try { Result = _fn(); }
+                    finally { _executing--; }
                 }
                 catch (Exception ex)
                 {
@@ -170,6 +189,7 @@ namespace NavisworksMcp
                 finally
                 {
                     Done.Set();
+                    Release();
                 }
             }
         }

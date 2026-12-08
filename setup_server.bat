@@ -1,6 +1,6 @@
 @echo off
 rem One-time setup of the MCP server for development: creates server\.venv, installs the pinned 'mcp' package and
-rem writes the blocks to add to Claude / Codex (claude_config_snippet.json, codex_config_snippet.toml).
+rem writes the blocks to add to Claude / Codex / Gemini (claude_config_snippet.json, codex_config_snippet.toml, gemini_config_snippet.json).
 rem Log: setup_result.txt     Needs Python 3.10+ and internet. (End users install dist\NavisworksMcp.zip instead.)
 setlocal
 cd /d "%~dp0"
@@ -31,6 +31,6 @@ if errorlevel 1 (
 "server\.venv\Scripts\python.exe" server\server.py --version >> "%LOG%" 2>&1
 type claude_config_snippet.json >> "%LOG%"
 echo RESULT=OK >> "%LOG%"
-echo Server ready (development). Snippets: claude_config_snippet.json, codex_config_snippet.toml
+echo Server ready (development). Snippets: claude_config_snippet.json, codex_config_snippet.toml, gemini_config_snippet.json
 if /i not "%~1"=="/no_pause" pause
 exit /b 0

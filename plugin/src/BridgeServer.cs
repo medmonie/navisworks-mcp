@@ -23,7 +23,6 @@ namespace NavisworksMcp
     internal sealed class BridgeServer : IDisposable
     {
         private const string TokenHeader = "x-navisworks-mcp-token";
-        private const int MaxHeaderBytes = 32 * 1024;
 
         private readonly BridgeConfig _cfg;
         private readonly RpcRouter _router;
@@ -36,6 +35,9 @@ namespace NavisworksMcp
         public DateTime StartedUtc { get; private set; }
         public bool IsRunning { get { return _running; } }
         public int Port { get { return _cfg.Port; } }
+
+        private const int MaxOpenConnections = 32;
+        private int _open;
         public long RequestCount { get { return Interlocked.Read(ref _requestCount); } }
 
         public BridgeServer(BridgeConfig cfg, RpcRouter router)
@@ -84,20 +86,36 @@ namespace NavisworksMcp
 
         private void AcceptLoop()
         {
+            int failures = 0;
             while (_running)
             {
                 TcpClient client;
                 try
                 {
                     client = _listener.AcceptTcpClient();
+                    failures = 0;
                 }
-                catch (Exception)
+                catch (Exception ex)
                 {
                     if (!_running) break;
-                    Thread.Sleep(50);
+                    // Log and back off (50 ms doubling to 5 s) instead of spinning silently (audit L10).
+                    failures++;
+                    if (failures <= 3 || failures % 50 == 0) Log.Write("Bridge accept failed (" + failures + "): " + ex.Message);
+                    Thread.Sleep(Math.Min(5000, 50 << Math.Min(failures, 7)));
                     continue;
                 }
-                ThreadPool.QueueUserWorkItem(_ => Handle(client));
+                // Cap connections that have not finished (before the token check, a local process could open many).
+                if (Interlocked.Increment(ref _open) > MaxOpenConnections)
+                {
+                    Interlocked.Decrement(ref _open);
+                    try { client.Close(); } catch { }
+                    continue;
+                }
+                ThreadPool.QueueUserWorkItem(_ =>
+                {
+                    try { Handle(client); }
+                    finally { Interlocked.Decrement(ref _open); }
+                });
             }
         }
 
@@ -120,7 +138,7 @@ namespace NavisworksMcp
                     }
                     catch (RpcException ex)
                     {
-                        Respond(stream, 400, Error(ex.Code, ex.Message, ex.Hint));
+                        Respond(stream, ex.Code == "PAYLOAD_TOO_LARGE" ? 413 : 400, Error(ex.Code, ex.Message, ex.Hint));
                         return;
                     }
                     if (req == null) return;
@@ -284,7 +302,8 @@ namespace NavisworksMcp
                 }
                 head.Write(buffer, 0, n);
                 headerEnd = IndexOfHeaderEnd(head.GetBuffer(), (int)head.Length);
-                if (headerEnd < 0 && head.Length > MaxHeader)
+                // also when the end of the headers arrives in the same read that takes them over the limit
+                if (headerEnd > MaxHeader || (headerEnd < 0 && head.Length > MaxHeader))
                     throw new RpcException("BAD_REQUEST", "HTTP headers too large.");
             }
 
@@ -305,8 +324,17 @@ namespace NavisworksMcp
             {
                 int c = lines[i].IndexOf(':');
                 if (c <= 0) continue;
-                req.Headers[lines[i].Substring(0, c).Trim()] = lines[i].Substring(c + 1).Trim();
+                var key = lines[i].Substring(0, c).Trim();
+                // Two Host or Content-Length headers have no single meaning (the last one used to win): refuse.
+                if ((string.Equals(key, "host", StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(key, "content-length", StringComparison.OrdinalIgnoreCase)) && req.Headers.ContainsKey(key))
+                    throw new RpcException("BAD_REQUEST", "Duplicate '" + key + "' header.");
+                req.Headers[key] = lines[i].Substring(c + 1).Trim();
             }
+
+            // A chunked body has no Content-Length and would be read as an empty body.
+            if (req.Headers.ContainsKey("transfer-encoding"))
+                throw new RpcException("BAD_REQUEST", "Transfer-Encoding is not supported; send Content-Length.");
 
             int contentLength = 0;
             string cl;
@@ -316,7 +344,8 @@ namespace NavisworksMcp
                     throw new RpcException("BAD_REQUEST", "Invalid Content-Length.");
             }
             if (contentLength > maxBodyBytes)
-                throw new RpcException("PAYLOAD_TOO_LARGE", "Request body exceeds " + maxBodyBytes + " bytes.");
+                throw new RpcException("PAYLOAD_TOO_LARGE", "Request body exceeds " + maxBodyBytes + " bytes.",
+                    "Send less per call, or raise maxRequestBytes in " + BridgeConfig.FilePath + " and restart the bridge.");
 
             var body = new byte[contentLength];
             int bodyStart = headerEnd + 4;

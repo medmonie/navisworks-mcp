@@ -28,8 +28,7 @@ namespace NavisworksMcp.Handlers
             int maxTargets = p.Int("max_targets", 100000, 1, 5000000);
             var targets = Nw.ResolveTargets(doc, index, p, notFound, maxTargets, out resolution);
 
-            var col = new ModelItemCollection();
-            foreach (var t in targets) col.Add(t);
+            var col = Nw.ToCollection(targets);
 
             switch (mode)
             {
@@ -62,10 +61,7 @@ namespace NavisworksMcp.Handlers
             {
                 try
                 {
-                    var box = col.BoundingBox();
-                    var vp = doc.CurrentViewpoint.CreateCopy();
-                    vp.ZoomBox(box);
-                    doc.CurrentViewpoint.CopyFrom(vp);
+                    ViewHandlers.ZoomTo(doc, col.BoundingBox());
                     result["zoomed"] = true;
                 }
                 catch (Exception ex)
@@ -118,8 +114,7 @@ namespace NavisworksMcp.Handlers
                 return result;
             }
 
-            var col = new ModelItemCollection();
-            foreach (var t in targets) col.Add(t);
+            var col = Nw.ToCollection(targets);
 
             switch (action)
             {
@@ -211,7 +206,7 @@ namespace NavisworksMcp.Handlers
             var obj = p.Obj("color");
             if (hex != null)
             {
-                var h = hex.TrimStart('#');
+                var h = hex.StartsWith("#", StringComparison.Ordinal) ? hex.Substring(1) : hex;
                 int rgb;
                 if (h.Length != 6 || !int.TryParse(h, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out rgb))
                     throw new RpcException("INVALID_PARAMS", "color_hex must look like #FF8800.");
@@ -219,6 +214,8 @@ namespace NavisworksMcp.Handlers
             }
             if (obj != null)
             {
+                if (!obj.Has("r") || !obj.Has("g") || !obj.Has("b"))
+                    throw new RpcException("INVALID_PARAMS", "color must specify r, g and b (0-255).");
                 int r = obj.Int("r", 0, 0, 255), g = obj.Int("g", 0, 0, 255), b = obj.Int("b", 0, 0, 255);
                 return new Color(r / 255.0, g / 255.0, b / 255.0);
             }

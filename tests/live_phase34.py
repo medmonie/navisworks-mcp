@@ -153,6 +153,52 @@ def write() -> int:
     print("     clash results:", total)
     expect.update({"viewpoint": vp_path, "set_a": a_path, "set_b": b_path, "clash_test": test, "clash_total": total})
 
+    # ------------------------------------------------------------ 1.4: '/' in names (M11), numeric equals (M10), stale ids (H7)
+    slash = f"Zone a/b {STAMP}"
+    step("create_search_set with '/' in its name", "create_search_set", {"name": slash, "folder": TAG,
+         "conditions": [{"category": "Item", "property": "Name", "operator": "contains", "value": fam}]}, show=300)
+    esc = f"{TAG}/" + slash.replace("/", "\\/")
+    ls14 = step("list_selection_sets (escaped)", "list_selection_sets", {"limit": 1000}, show=0)
+    paths14 = [i.get("path") for i in (ls14 or {}).get("items", [])]
+    check("a '/' inside a set name is escaped in the path", esc in paths14, str([x for x in paths14 if STAMP in (x or "")]))
+    step("rename_set by escaped path", "rename_set", {"path": esc, "new_name": slash + " x"}, show=300)
+    step("delete_set by the old unescaped form", "delete_set", {"path": f"{TAG}/{slash} x", "confirm": True}, show=300)
+    ls14b = step("list_selection_sets after delete", "list_selection_sets", {"limit": 1000}, show=0)
+    check("set with '/' renamed and deleted", not any(STAMP in (x or "") and "a\\/b" in (x or "") for x in
+          [i.get("path") for i in (ls14b or {}).get("items", [])]))
+
+    num = None
+    props = step("get_item_properties (numeric)", "get_item_properties", {"item_ids": ids[:3], "max_items": 3}, show=0)
+    for it in (props or {}).get("items", []):
+        for cat in it.get("categories", []):
+            for pr in cat.get("properties", []):
+                if pr.get("type") in ("DoubleLength", "DoubleArea", "DoubleVolume") and pr.get("value"):
+                    num = (it["id"], cat["category"], pr["name"], pr["value"])
+                    break
+            if num: break
+        if num: break
+    if num:
+        number_only = num[3].split()[0]
+        hit = step("find_items_by_property equals number without unit", "find_items_by_property",
+                   {"category": num[1], "property": num[2], "operator": "equals", "value": number_only,
+                    "scope_item_id": num[0], "limit": 5}, show=300)
+        check(f"'{number_only}' equals '{num[3]}' ({num[1]} > {num[2]})", bool(hit and hit.get("total", 0) >= 1), str(hit)[:200])
+        other = f"{float(number_only.replace(',', '')) * 1.01 + 1:.3f}"   # clearly different (1 % + 1)
+        miss = step("find_items_by_property equals another number", "find_items_by_property",
+                    {"category": num[1], "property": num[2], "operator": "equals", "value": other,
+                     "scope_item_id": num[0], "limit": 5}, show=0)
+        check("a different number does not match", miss is not None and miss.get("total") == 0, str(miss)[:200])
+    else:
+        skip("numeric equals", "no length/area/volume property on the sample elements")
+
+    env = rpc("get_session_status", {})
+    gen = env.get("id_generation")
+    check("replies carry the id generation", isinstance(gen, str) and len(gen) > 6, str(gen))
+    ok_same = rpc("get_item_properties", {"item_ids": ids[:1], "id_generations": [gen]})
+    check("ids of the current generation are accepted", ok_same.get("ok") is True, str(ok_same.get("code")))
+    stale = rpc("set_user_properties", {"item_ids": ids[:1], "properties": {"X": "1"}, "id_generations": ["0-old-0"]})
+    check("ids of an older generation are refused with STALE_IDS (nothing written)", stale.get("code") == "STALE_IDS", str(stale)[:160])
+
     # ------------------------------------------------------------ comments
     body = f"MCP comment {STAMP}"
     step("add_comment viewpoint", "add_comment", {"target_kind": "viewpoint", "path": vp_path, "body": body + " vp"}, show=300)
@@ -222,7 +268,27 @@ def write() -> int:
             for a in imp["actions"]:
                 if a["type"] == "set" and a.get("action") == "create":
                     step(f"delete imported set {a['path']}", "delete_set", {"path": a["path"], "confirm": True})
+            left = step("list_selection_sets after deleting imported sets", "list_selection_sets", {"limit": 1000}, show=0)
+            gone = {a["path"] for a in imp["actions"] if a["type"] == "set" and a.get("action") == "create"}
+            still = [i["path"] for i in (left or {}).get("items", []) if i.get("path") in gone]
+            check("deleted sets are really gone (inside a folder)", not still, str(still))
         step("import_template wrong format", "import_template", {"template": {"format": "x"}}, expect_ok=False, expect_code="INVALID_TEMPLATE")
+        # Audit: tolerances convert between units (a millimetre template into this document).
+        tpl_mm = json.loads(json.dumps(tpl))
+        tpl_mm["source_units"] = "Millimeters"
+        for c in tpl_mm.get("clash_tests", []):
+            c["tolerance"] = 25.4
+            c["name"] = c["name"] + " mm"
+        imm = step("import_template mm template", "import_template", {"template": tpl_mm, "on_conflict": "skip", "dry_run": False}, show=300)
+        if imm:
+            tname = next((a["name"] for a in imm["actions"] if a["type"] == "clash_test"), None)
+            ts = step("get_clash_tests (mm import)", "get_clash_tests", show=0)
+            tt = next((x for x in (ts or {}).get("tests", []) if x["name"] == tname), {})
+            want = 25.4 * 0.001 / {"feet": 0.3048, "millimeters": 0.001, "meters": 1.0, "inches": 0.0254}.get(doc["units"].lower(), 0.3048)
+            check("25.4 mm tolerance converted to document units", abs((tt.get("tolerance") or 0) - want) < 1e-6,
+                  f"{tt.get('tolerance')} {doc['units']} (want {want:.6g})")
+            if tname:
+                step("delete mm test", "delete_clash_test", {"test_name": tname, "confirm": True})
     expect["template_file"] = str(tpl_path)
 
     # ------------------------------------------------------------ TimeLiner
@@ -240,7 +306,10 @@ def write() -> int:
            dict(rows[1], planned_start="2027-02-10", planned_end="2027-02-01")]
     v = step("create_timeliner_tasks validation", "create_timeliner_tasks", {"tasks": bad, "dry_run": False}, show=400)
     if v:
-        check("invalid rows create nothing", v.get("created") == 0 and len(v["errors"]) == 3, str(v["errors"]))
+        # 3 field errors + (1.3.0, audit H5) each row's parent is not in this batch nor an existing task.
+        field = [e for e in v["errors"] if "parent" not in e]
+        check("invalid rows create nothing", v.get("created") == 0 and len(field) == 3
+              and sum(1 for e in v["errors"] if "parent" in e) == 3, str(v["errors"]))
     dr = step("create_timeliner_tasks dry_run", "create_timeliner_tasks", {"tasks": rows}, show=400)
     if dr:
         check("dry run: no errors", not dr["errors"], str(dr["errors"]))
@@ -272,7 +341,28 @@ def write() -> int:
     step("delete_timeliner_tasks guard", "delete_timeliner_tasks", {"tasks": [f"N{STAMP}"]}, expect_ok=False, expect_code="CONFIRMATION_REQUIRED")
     dl = step("delete_timeliner_tasks", "delete_timeliner_tasks", {"tasks": [f"N{STAMP}"], "confirm": True}, show=300)
     if dl:
-        check("deleted 1 task", dl.get("deleted") == 1)
+        check("deleted 1 task (verified in the task list)", dl.get("deleted") == 1 and dl.get("tasks_removed_total") == 1 and "warning" not in dl, str(dl)[:200])
+    # Audit H5: numeric P6 / MS Project ids in a schedule that already has at least five top-level tasks.
+    lt0 = step("list tasks (top level)", "list_timeliner_tasks", {"limit": 1000}, show=0)
+    top = sum(1 for t in (lt0 or {}).get("tasks", []) if t["depth"] == 0)
+    fill = [{"name": f"MCP top {STAMP} {k}", "planned_start": "2027-05-03", "planned_end": "2027-05-07"} for k in range(max(0, 5 - top))]
+    if fill:
+        step("create filler top-level tasks", "create_timeliner_tasks", {"tasks": fill, "dry_run": False}, show=0)
+    l1, l2, l3 = f"MCP L1 {STAMP}", f"MCP L2 {STAMP}", f"MCP L3 {STAMP}"
+    three = [{"name": l1, "display_id": "1", "planned_start": "2027-06-01", "planned_end": "2027-06-30"},
+             {"name": l2, "display_id": "2", "parent": "1", "planned_start": "2027-06-01", "planned_end": "2027-06-15"},
+             {"name": l3, "display_id": "3", "parent": "2", "planned_start": "2027-06-01", "planned_end": "2027-06-05"}]
+    c3 = step("create 3-level numeric-id tasks", "create_timeliner_tasks", {"tasks": three, "dry_run": False}, show=300)
+    if c3:
+        check("3 numeric-id tasks created", c3.get("created") == 3, str(c3)[:300])
+    lt3 = step("list numeric-id tasks", "list_timeliner_tasks", {"name_contains": f"L3 {STAMP}", "limit": 10}, show=0)
+    p3 = next((t["path"] for t in (lt3 or {}).get("tasks", []) if t["name"] == l3), None)
+    check("numeric parents resolve to rows of the same import", p3 == f"{l1}/{l2}/{l3}", f"{top} top-level tasks before; {p3}")
+    dels = [l1] + [f["name"] for f in fill]
+    dd = step("delete_timeliner_tasks dry_run", "delete_timeliner_tasks", {"tasks": dels, "dry_run": True}, show=0)
+    if dd:
+        check("delete dry_run lists without deleting", dd.get("dry_run") is True and dd.get("child_tasks_also_deleted") == 2, str(dd)[:300])
+    step("delete numeric-id tasks", "delete_timeliner_tasks", {"tasks": dels, "confirm": True}, show=0)
     expect["tasks"] = {"parent": parent, "children": ["Zone A", "Zone B"], "zone_a_set": a_path}
 
     # ------------------------------------------------------------ save a test copy

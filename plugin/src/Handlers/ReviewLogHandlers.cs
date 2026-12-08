@@ -141,8 +141,20 @@ namespace NavisworksMcp.Handlers
             }
             if (p.Str("status") != null) cond("status = @st", "@st", p.Str("status").ToLowerInvariant());
             if (p.Str("text_contains") != null)
-                cond("(subject LIKE @t OR body LIKE @t OR refs LIKE @t)", "@t", "%" + p.Str("text_contains") + "%");
-            if (p.Str("since") != null) cond("created_utc >= @since", "@since", p.Str("since"));
+            {
+                // Escape LIKE wildcards so "50%" or "A_B" match literally (audit L14).
+                var lit = p.Str("text_contains").Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_");
+                cond("(subject LIKE @t ESCAPE '\\' OR body LIKE @t ESCAPE '\\' OR refs LIKE @t ESCAPE '\\')", "@t", "%" + lit + "%");
+            }
+            if (p.Str("since") != null)
+            {
+                // created_utc is stored as yyyy-MM-ddTHH:mm:ssZ; compare in the same form (audit L14).
+                DateTime since;
+                if (!DateTime.TryParse(p.Str("since"), CultureInfo.InvariantCulture,
+                        DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out since))
+                    throw new RpcException("INVALID_PARAMS", "since must be a date or date-time, e.g. 2026-12-01 or 2026-12-01T08:00:00Z.");
+                cond("created_utc >= @since", "@since", since.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture));
+            }
             if (p.Has("relates_to")) cond("(relates_to = @rel OR id = @rel)", "@rel", p.Int("relates_to", 0, 1, int.MaxValue));
             if (p.Str("author") != null) cond("author = @au", "@au", p.Str("author"));
             var whereSql = where.Count == 0 ? "" : " WHERE " + string.Join(" AND ", where);
@@ -169,7 +181,7 @@ namespace NavisworksMcp.Handlers
                         object refs = null;
                         if (!r.IsDBNull(7))
                         {
-                            try { refs = new System.Web.Script.Serialization.JavaScriptSerializer().DeserializeObject(r.GetString(7)); }
+                            try { refs = Json.DeserializeAny(r.GetString(7)); }
                             catch { refs = r.GetString(7); }
                         }
                         entries.Add(new Dictionary<string, object>
@@ -213,8 +225,13 @@ namespace NavisworksMcp.Handlers
             if (File.Exists(full))
                 throw new RpcException("ALREADY_EXISTS", "'" + full + "' already exists; this tool never overwrites files.", "Choose a new file name.");
             var current = doc.FileName ?? "";
-            if (current.Length > 0 && string.Equals(Path.GetFullPath(current), full, StringComparison.OrdinalIgnoreCase))
-                throw new RpcException("INVALID_PARAMS", "That is the file that is open.", "Choose a new file name.");
+            if (current.Length > 0)
+            {
+                string currentFull = null;
+                try { currentFull = Path.GetFullPath(current); } catch { }
+                if (currentFull != null && string.Equals(currentFull, full, StringComparison.OrdinalIgnoreCase))
+                    throw new RpcException("INVALID_PARAMS", "That is the file that is open.", "Choose a new file name.");
+            }
             var dir = Path.GetDirectoryName(full);
             if (!Directory.Exists(dir))
                 throw new RpcException("NOT_FOUND", "Folder '" + dir + "' does not exist.");

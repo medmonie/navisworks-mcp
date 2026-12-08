@@ -38,9 +38,11 @@ namespace NavisworksMcp.Handlers
                 case VariantDataType.IdentifierString: d["value"] = v.ToIdentifierString(); break;
                 case VariantDataType.Boolean: d["value"] = v.ToBoolean(); break;
                 case VariantDataType.Int32: d["value"] = v.ToInt32(); break;
+#if !NAVISWORKS2024   // 64-bit and unsigned property values exist from 2025/2027 (not in the 2024 API)
                 case VariantDataType.Int64: d["value"] = v.ToInt64().ToString(CultureInfo.InvariantCulture); break;
                 case VariantDataType.Nat32: d["value"] = v.ToNat32().ToString(CultureInfo.InvariantCulture); break;
                 case VariantDataType.Nat64: d["value"] = v.ToNat64().ToString(CultureInfo.InvariantCulture); break;
+#endif
                 case VariantDataType.Double:
                 case VariantDataType.DoubleLength:
                 case VariantDataType.DoubleArea:
@@ -69,9 +71,21 @@ namespace NavisworksMcp.Handlers
             return Convert.ToDouble(o, CultureInfo.InvariantCulture);
         }
 
+        /// <summary>A value that does not fit its declared type is a fault in the template, not in the plugin.</summary>
         private static VariantData ValueIn(Params v)
         {
             if (v == null) return VariantData.FromNone();
+            try { return ValueInCore(v); }
+            catch (RpcException) { throw; }
+            catch (Exception ex)
+            {
+                throw new RpcException("INVALID_TEMPLATE",
+                    "Invalid " + (v.Str("type") ?? "None") + " value in a template condition: " + ex.Message);
+            }
+        }
+
+        private static VariantData ValueInCore(Params v)
+        {
             var type = v.Str("type") ?? "None";
             var raw = v.Raw("value");
             switch (type)
@@ -81,16 +95,27 @@ namespace NavisworksMcp.Handlers
                 case "IdentifierString": return VariantData.FromIdentifierString(v.Str("value") ?? "");
                 case "Boolean": return VariantData.FromBoolean(Convert.ToBoolean(raw, CultureInfo.InvariantCulture));
                 case "Int32": return VariantData.FromInt32(Convert.ToInt32(raw, CultureInfo.InvariantCulture));
+#if NAVISWORKS2024
+                // A template from 2025+ may carry 64-bit / unsigned values; 2024 only has Int32 and Double.
+                case "Int64":
+                case "Nat32":
+                case "Nat64":
+                {
+                    var n = Convert.ToDecimal(raw, CultureInfo.InvariantCulture);
+                    return n >= int.MinValue && n <= int.MaxValue ? VariantData.FromInt32((int)n) : VariantData.FromDouble((double)n);
+                }
+#else
                 case "Int64": return VariantData.FromInt64(Convert.ToInt64(raw, CultureInfo.InvariantCulture));
                 case "Nat32": return VariantData.FromNat32(Convert.ToUInt32(raw, CultureInfo.InvariantCulture));
                 case "Nat64": return VariantData.FromNat64(Convert.ToUInt64(raw, CultureInfo.InvariantCulture));
+#endif
                 case "Double": return VariantData.FromDouble(D(raw));
                 case "DoubleLength": return VariantData.FromDoubleLength(D(raw));
                 case "DoubleArea": return VariantData.FromDoubleArea(D(raw));
                 case "DoubleVolume": return VariantData.FromDoubleVolume(D(raw));
                 case "DoubleAngle": return VariantData.FromDoubleAngle(D(raw));
                 case "DateTime":
-                    return VariantData.FromDateTime(DateTime.Parse(v.Str("value"), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind));
+                    return VariantData.FromDateTime(DateTime.Parse(v.RequireStr("value"), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind));
                 case "NamedConstant":
                     return VariantData.FromNamedConstant(new NamedConstant(v.Str("value") ?? "", v.Str("display") ?? v.Str("value") ?? ""));
                 default:
@@ -134,10 +159,10 @@ namespace NavisworksMcp.Handlers
             if (cat == null) throw new RpcException("INVALID_TEMPLATE", "A search condition has no category.");
             var prop = NameIn(c.Obj("property"));
             SearchConditionComparison cmp;
-            if (!Enum.TryParse(c.Str("comparison") ?? "", true, out cmp))
+            if (!Nw.TryParseEnumName(c.Str("comparison") ?? "", out cmp))
                 throw new RpcException("INVALID_TEMPLATE", "Unknown comparison '" + c.Str("comparison") + "'.");
             SearchConditionOptions opt = SearchConditionOptions.None;
-            if (!string.IsNullOrEmpty(c.Str("options")) && !Enum.TryParse(c.Str("options"), true, out opt))
+            if (!string.IsNullOrEmpty(c.Str("options")) && !Nw.TryParseEnumName(c.Str("options"), out opt))
                 throw new RpcException("INVALID_TEMPLATE", "Unknown options '" + c.Str("options") + "'.");
 
             if (prop == null)
@@ -254,14 +279,19 @@ namespace NavisworksMcp.Handlers
                         { "selection_b", b }
                     };
                     try { td["merge_composites"] = t.MergeComposites; } catch { }
-                    try { td["priority"] = t.Priority; } catch { }
+#if !NAVISWORKS2024
+                    try { td["priority"] = t.Priority; } catch { }   // no clash-test priority in the 2024 API
+#endif
                     try
                     {
                         var rules = new List<object>();
                         foreach (Rule rule in t.IgnoreRules)
                             rules.Add(new Dictionary<string, object>
                             {
-                                { "name", rule.DisplayName }, { "enabled", rule.IsEnabled }, { "has_parameters", rule.SomeParamsAreSet }
+                                { "name", rule.DisplayName }, { "enabled", rule.IsEnabled },
+#if !NAVISWORKS2024
+                                { "has_parameters", rule.SomeParamsAreSet }
+#endif
                             });
                         td["ignore_rules"] = rules;
                     }
@@ -274,8 +304,7 @@ namespace NavisworksMcp.Handlers
             {
                 var set = e.Item as SelectionSet;
                 if (set == null) continue;
-                bool inFolder = folder == null || e.Path.Equals(folder.Trim('/'), StringComparison.OrdinalIgnoreCase) ||
-                                e.Path.StartsWith(folder.Trim('/') + "/", StringComparison.OrdinalIgnoreCase);
+                bool inFolder = folder == null || NamePath.IsAtOrUnder(e.Path, folder);
                 bool needed = neededSets.Contains(e.Path);
                 if (!needed && !(includeSets && inFolder)) continue;
 
@@ -329,14 +358,14 @@ namespace NavisworksMcp.Handlers
         private static ViewpointHandlers.SavedEntry FindSetByPath(Document doc, string path)
         {
             return ViewpointHandlers.Flatten(SavedItemOps.Top(doc.SelectionSets))
-                .FirstOrDefault(e => e.Item is SelectionSet && string.Equals(e.Path, path.Trim('/'), StringComparison.OrdinalIgnoreCase));
+                .FirstOrDefault(e => e.Item is SelectionSet && NamePath.Same(e.Path, path));
         }
 
         private static void SplitPath(string path, out string folder, out string name)
         {
-            var parts = path.Trim('/').Split('/');
-            name = parts[parts.Length - 1];
-            folder = parts.Length > 1 ? string.Join("/", parts.Take(parts.Length - 1)) : null;
+            var parts = NamePath.Split(path);
+            name = parts.Count > 0 ? parts[parts.Count - 1] : "";
+            folder = parts.Count > 1 ? string.Join("/", parts.Take(parts.Count - 1).Select(NamePath.Escape)) : null;
         }
 
         private static string UniqueName(Func<string, bool> exists, string name)
@@ -352,6 +381,17 @@ namespace NavisworksMcp.Handlers
         [MethodImpl(MethodImplOptions.NoInlining)]
         public static object ImportTemplate(Params p)
         {
+            bool dryRun = p.Bool("dry_run", true);
+            // Nothing here can be rolled back (the API has no rollback), so a real import first runs as a dry run:
+            // a conflict with on_conflict=fail, an unknown comparison or a bad value in the LAST entry is then
+            // reported before the first set is created, not after half the template went in.
+            if (!dryRun) ImportCore(p, true);
+            return ImportCore(p, dryRun);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static object ImportCore(Params p, bool dryRun)
+        {
             var doc = Nw.RequireDocument();
             var t = p.Obj("template");
             if (t == null) throw new RpcException("INVALID_PARAMS", "template is required.");
@@ -363,8 +403,7 @@ namespace NavisworksMcp.Handlers
             var onConflict = (p.Str("on_conflict") ?? "skip").ToLowerInvariant();
             if (onConflict != "skip" && onConflict != "rename" && onConflict != "fail")
                 throw new RpcException("INVALID_PARAMS", "on_conflict must be skip, rename or fail.");
-            bool dryRun = p.Bool("dry_run", true);
-            var folderPrefix = (p.Str("target_folder") ?? "").Trim('/');
+            var folderPrefix = NamePath.Normalize(p.Str("target_folder"));
             var setsIn = t.ObjList("sets");
             var testsIn = t.ObjList("clash_tests");
 
@@ -373,13 +412,24 @@ namespace NavisworksMcp.Handlers
             var setPathMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase); // template path -> doc path
             int setsCreated = 0, testsCreated = 0, skipped = 0;
             var srcUnits = t.Str("source_units");
+            double lengthScale = 1.0;   // template length -> document length
             if (srcUnits != null && !string.Equals(srcUnits, doc.Units.ToString(), StringComparison.OrdinalIgnoreCase))
-                warnings.Add("Units differ (template " + srcUnits + ", document " + doc.Units + "): clash tolerances and length values in search conditions are used as stored, not converted.");
+            {
+                double from = ClashAuthoringHandlers.MetresPerUnit(srcUnits), to = ClashAuthoringHandlers.MetresPerUnit(doc.Units.ToString());
+                if (from > 0 && to > 0)
+                {
+                    lengthScale = from / to;
+                    warnings.Add("Units differ (template " + srcUnits + ", document " + doc.Units + "): clash tolerances are converted (x" +
+                                 lengthScale.ToString("R", CultureInfo.InvariantCulture) + "); length values inside search conditions are used as stored, not converted.");
+                }
+                else
+                    warnings.Add("Units differ (template " + srcUnits + ", document " + doc.Units + ") and could not be converted: clash tolerances and length values in search conditions are used as stored.");
+            }
 
             // ---- sets
             foreach (var s in setsIn)
             {
-                var srcPath = s.RequireStr("path").Trim('/');
+                var srcPath = NamePath.Normalize(s.RequireStr("path"));
                 var docPath = folderPrefix.Length > 0 ? folderPrefix + "/" + srcPath : srcPath;
                 string folder, name;
                 SplitPath(docPath, out folder, out name);
@@ -401,7 +451,7 @@ namespace NavisworksMcp.Handlers
                     var parentEntry = folder == null ? null : SavedItemOps.FindFolder(doc.SelectionSets, folder);
                     var siblings = parentEntry == null ? SavedItemOps.Top(doc.SelectionSets) : parentEntry.Children;
                     name = UniqueName(n => siblings.Cast<SavedItem>().Any(x => string.Equals(x.DisplayName, n, StringComparison.OrdinalIgnoreCase)), name);
-                    docPath = (folder == null ? "" : folder + "/") + name;
+                    docPath = NamePath.Join(folder, name);
                     action["path"] = docPath;
                 }
                 setPathMap[srcPath] = docPath;
@@ -413,14 +463,11 @@ namespace NavisworksMcp.Handlers
                     bool prune = s.Bool("prune_below_match", true);
                     search.PruneBelowMatch = prune;
                     SearchLocations loc;
-                    search.Locations = Enum.TryParse(s.Str("locations") ?? "", true, out loc) ? loc : SearchLocations.DescendantsAndSelf;
+                    search.Locations = Nw.TryParseEnumName(s.Str("locations") ?? "", out loc) ? loc : SearchLocations.DescendantsAndSelf;
                     var scope = s.Obj("scope");
-                    bool scoped = false;
                     if (scope != null && string.Equals(scope.Str("kind"), "items", StringComparison.OrdinalIgnoreCase))
-                    {
                         warnings.Add("Set '" + docPath + "' was scoped to specific items in the source; it searches the whole model here.");
-                    }
-                    if (!scoped) search.Selection.SelectAll();
+                    search.Selection.SelectAll();
                     var conds = s.ObjList("conditions");
                     if (conds.Count == 0) throw new RpcException("INVALID_TEMPLATE", "Search set '" + srcPath + "' has no conditions.");
                     foreach (var c in conds) search.SearchConditions.Add(ConditionIn(c));
@@ -437,8 +484,7 @@ namespace NavisworksMcp.Handlers
                     action["matched_items"] = items.Count;
                     action["missing_guids"] = notFound.Count;
                     if (items.Count == 0) warnings.Add("Static set '" + docPath + "': none of its " + guids.Count + " items exist in this document.");
-                    var col = new ModelItemCollection();
-                    foreach (var i in items) col.Add(i);
+                    var col = Nw.ToCollection(items);
                     newSet = new SelectionSet(col) { DisplayName = name };
                 }
                 action["action"] = "create";
@@ -451,6 +497,8 @@ namespace NavisworksMcp.Handlers
 
             // ---- clash tests
             List<ClashTest> existingTests = null;
+            // Names in use, including tests this import creates: two tests of one template must not get the same name.
+            var takenTestNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             if (testsIn.Count > 0)
             {
                 try { existingTests = ClashHandlers.AllTests(doc.GetClash()); }
@@ -458,26 +506,32 @@ namespace NavisworksMcp.Handlers
                 {
                     throw new RpcException("CLASH_UNAVAILABLE", "Clash Detective is not available; the template's clash tests cannot be imported.");
                 }
+                foreach (var et in existingTests) takenTestNames.Add(et.DisplayName);
             }
             foreach (var ti in testsIn)
             {
                 var name = ti.RequireStr("name");
                 var action = new Dictionary<string, object> { { "type", "clash_test" }, { "name", name } };
-                if (existingTests.Any(x => string.Equals(x.DisplayName, name, StringComparison.OrdinalIgnoreCase)))
+                if (takenTestNames.Contains(name))
                 {
                     if (onConflict == "fail") throw new RpcException("ALREADY_EXISTS", "Clash test '" + name + "' already exists.");
                     if (onConflict == "skip") { action["action"] = "skip (exists)"; actions.Add(action); skipped++; continue; }
-                    name = UniqueName(n => existingTests.Any(x => string.Equals(x.DisplayName, n, StringComparison.OrdinalIgnoreCase)), name);
+                    name = UniqueName(n => takenTestNames.Contains(n), name);
                     action["name"] = name;
                 }
+                takenTestNames.Add(name);
 
                 var test = new ClashTest { DisplayName = name };
                 ClashTestType type;
-                if (!Enum.TryParse(ti.Str("test_type") ?? "Hard", true, out type))
+                if (!Nw.TryParseEnumName(ti.Str("test_type") ?? "Hard", out type))
                     throw new RpcException("INVALID_TEMPLATE", "Unknown test_type '" + ti.Str("test_type") + "'.");
                 test.TestType = type;
                 var tol = ti.Dbl("tolerance");
-                if (tol.HasValue) test.Tolerance = tol.Value;
+                if (tol.HasValue)
+                {
+                    if (tol.Value < 0) throw new RpcException("INVALID_TEMPLATE", "Clash test '" + name + "' has a negative tolerance.");
+                    test.Tolerance = tol.Value * lengthScale;
+                }
                 if (ti.Has("merge_composites")) test.MergeComposites = ti.Bool("merge_composites", false);
 
                 bool sidesOk = true;
@@ -500,7 +554,7 @@ namespace NavisworksMcp.Handlers
                         foreach (var sp in setPaths)
                         {
                             string mapped;
-                            var docPath = setPathMap.TryGetValue(sp.Trim('/'), out mapped) ? mapped : sp.Trim('/');
+                            var docPath = setPathMap.TryGetValue(NamePath.Normalize(sp), out mapped) ? mapped : NamePath.Normalize(sp);
                             var entry = FindSetByPath(doc, docPath);
                             if (entry == null && dryRun && setPathMap.ContainsValue(docPath)) { described.Add(docPath + " (created by this import)"); continue; }
                             if (entry == null) { warnings.Add("'" + name + "' " + pair.Item1 + ": set '" + docPath + "' not found."); sidesOk = false; continue; }
@@ -515,8 +569,7 @@ namespace NavisworksMcp.Handlers
                         var guids = side.StrList("instance_guids");
                         var notFound = new List<string>();
                         var items = Nw.FindByGuids(doc, guids, notFound);
-                        var col = new ModelItemCollection();
-                        foreach (var i in items) col.Add(i);
+                        var col = Nw.ToCollection(items);
                         pair.Item2.Selection.CopyFrom(col);
                         action[pair.Item1] = items.Count + " explicit items (" + notFound.Count + " GUIDs missing)";
                         if (items.Count == 0) sidesOk = false;
@@ -556,6 +609,7 @@ namespace NavisworksMcp.Handlers
                 actions.Add(action);
                 if (dryRun) continue;
                 doc.GetClash().TestsData.TestsAddCopy(doc.GetClash().TestsData.Value.TestsRoot, test);
+                existingTests = ClashHandlers.AllTests(doc.GetClash());   // an edit replaces the stored test objects
                 testsCreated++;
             }
 

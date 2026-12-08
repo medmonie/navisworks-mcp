@@ -11,7 +11,6 @@ namespace NavisworksMcp
     {
         public Func<Params, object> Handler;
         public bool LongRunning;
-        public bool NeedsUiThread = true;
     }
 
     /// <summary>Maps JSON-RPC method names to handlers and wraps results in { ok, result | error } envelopes.</summary>
@@ -50,7 +49,7 @@ namespace NavisworksMcp
             Add("zoom_to_items", ViewHandlers.ZoomToItems);
             Add("set_section_box", ViewHandlers.SetSectionBox);
             Add("save_viewpoint", ViewHandlers.SaveViewpoint);
-            Add("audit_model_freshness", AuditHandlers.AuditModelFreshness);
+            Add("audit_model_freshness", AuditHandlers.AuditModelFreshness, longRunning: true);
             Add("check_property_completeness", AuditHandlers.CheckPropertyCompleteness, longRunning: true);
 
             // Phase 2 - search & sets
@@ -119,13 +118,21 @@ namespace NavisworksMcp
                 req.TryGetValue("params", out rawParams);
                 var p = new Params(rawParams as IDictionary<string, object>);
 
-                object result = m.NeedsUiThread
-                    ? UiDispatcher.Invoke(() => m.Handler(p), m.LongRunning ? _cfg.LongOperationTimeoutMs : _cfg.UiTimeoutMs)
-                    : m.Handler(p);
+                // Stale-id check before the handler and the generation stamp after it run on the UI thread with the
+                // handler itself, so nothing can change the model in between (audit H7).
+                string generation = null;
+                object result = UiDispatcher.Invoke(() =>
+                {
+                    IdGeneration.Check(p);
+                    var r = m.Handler(p);
+                    generation = IdGeneration.Current();
+                    return r;
+                }, m.LongRunning ? _cfg.LongOperationTimeoutMs : _cfg.UiTimeoutMs);
 
                 return new Dictionary<string, object>
                 {
-                    { "id", id }, { "ok", true }, { "result", result }, { "elapsed_ms", sw.ElapsedMilliseconds }
+                    { "id", id }, { "ok", true }, { "result", result }, { "id_generation", generation },
+                    { "elapsed_ms", sw.ElapsedMilliseconds }
                 };
             }
             catch (Exception ex)

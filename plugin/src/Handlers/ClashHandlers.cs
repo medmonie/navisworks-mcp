@@ -16,6 +16,16 @@ namespace NavisworksMcp.Handlers
     {
         internal static readonly string[] StatusNames = { "new", "active", "reviewed", "approved", "resolved" };
 
+        /// <summary>The "statuses" filter, lower-cased and validated (cleanup: was parsed in three handlers).</summary>
+        internal static HashSet<string> ParseStatuses(Params p)
+        {
+            var statuses = new HashSet<string>(p.StrList("statuses").Select(s => s.ToLowerInvariant()));
+            foreach (var s in statuses)
+                if (Array.IndexOf(StatusNames, s) < 0)
+                    throw new RpcException("INVALID_PARAMS", "Unknown status '" + s + "'.", "Use: " + string.Join(", ", StatusNames));
+            return statuses;
+        }
+
         [MethodImpl(MethodImplOptions.NoInlining)]
         public static int CountTests(Document doc)
         {
@@ -141,10 +151,7 @@ namespace NavisworksMcp.Handlers
             int limit = p.Int("limit", 50, 1, 200);
             bool includePaths = p.Bool("include_item_paths", true);
             bool includeGrid = p.Bool("include_grid", true);
-            var statuses = new HashSet<string>(p.StrList("statuses").Select(s => s.ToLowerInvariant()));
-            foreach (var s in statuses)
-                if (Array.IndexOf(StatusNames, s) < 0)
-                    throw new RpcException("INVALID_PARAMS", "Unknown status '" + s + "'.", "Use: " + string.Join(", ", StatusNames));
+            var statuses = ParseStatuses(p);
 
             var rows = Flatten(test);
             if (statuses.Count > 0)
@@ -217,8 +224,8 @@ namespace NavisworksMcp.Handlers
             if (grid != null && c != null) d["grid_location"] = grid.Describe(c);
 
             AddIfPresent(d, "description", r.Description);
-            AddIfPresent(d, "assigned_to", Who(r.AssignedTo));
-            AddIfPresent(d, "approved_by", Who(r.ApprovedBy));
+            AddIfPresent(d, "assigned_to", Compat.AssignedTo(r));
+            AddIfPresent(d, "approved_by", Compat.ApprovedBy(r));
             if (r.CreatedTime.HasValue) d["created"] = r.CreatedTime.Value.ToString("yyyy-MM-dd HH:mm");
             if (r.Comments != null && r.Comments.Count > 0)
                 d["comments"] = r.Comments.Select(cm => (object)Nw.Truncate(cm.Body, 300)).Take(10).ToList();
@@ -231,11 +238,6 @@ namespace NavisworksMcp.Handlers
             return d;
         }
 
-
-        internal static string Who(Assignee a)
-        {
-            try { return a != null && a.Assigned ? a.DisplayName : null; } catch { return null; }
-        }
 
         internal static void AddIfPresent(Dictionary<string, object> d, string key, object value)
         {

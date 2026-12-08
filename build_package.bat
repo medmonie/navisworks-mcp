@@ -1,6 +1,6 @@
 @echo off
 rem Builds the distributables in dist\ (log: package_build.txt):
-rem   NavisworksMcp.zip         installer: plugin bundle for Navisworks Manage 2025-2027 (those built), navisworks-mcp-server.exe,
+rem   NavisworksMcp.zip         installer: plugin bundle for Navisworks Manage 2024-2027 (those built), navisworks-mcp-server.exe,
 rem                             install.bat / uninstall.bat
 rem   NavisworksMcp-source.zip  clean source tree for building on another PC (no bin, obj, .venv, dist, refs, logs)
 rem Needs on THIS machine only: .NET SDK 8+, Python 3.10+ with server\.venv (run setup_server.bat once).
@@ -27,14 +27,16 @@ mkdir "%OUT%\plugin"
 echo [1/5] plugin >> "%LOG%"
 set FOUND=0
 set "MISSING="
-for %%Y in (2025 2026 2027) do call :release %%Y || goto fail
+for %%Y in (2024 2025 2026 2027) do call :release %%Y || goto fail
 if "%FOUND%"=="0" goto fail
 
 echo [2/5] server exe >> "%LOG%"
-%PY% -m pip install -r server\requirements.txt pyinstaller typer >> "%LOG%" 2>&1 || goto fail
+rem Release builds install the hash-locked set (audit L8); a changed or substituted package fails the build.
+%PY% -m pip install --require-hashes -r server\requirements-lock.txt >> "%LOG%" 2>&1 || goto fail
 %PY% -m PyInstaller --onefile --noconfirm --name navisworks-mcp-server --collect-all mcp --paths server ^
-  --hidden-import catalog --hidden-import app --hidden-import bridge_client --hidden-import tools_core ^
-  --hidden-import tools_see --hidden-import tools_clash --hidden-import report --hidden-import client_config ^
+  --hidden-import catalog --hidden-import app --hidden-import bridge_client --hidden-import paths ^
+  --hidden-import tools_core --hidden-import tools_see --hidden-import tools_clash ^
+  --hidden-import tools_memory --hidden-import tools_4d --hidden-import report --hidden-import client_config ^
   --distpath "%OUT%" --workpath "%STAGE%\_work" --specpath "%STAGE%\_work" server\server.py >> "%LOG%" 2>&1 || goto fail
 if not exist "%OUT%\navisworks-mcp-server.exe" goto fail
 
@@ -50,7 +52,7 @@ echo [5/5] source zip >> "%LOG%"
 set "SRC=%STAGE%\_src\navisworks-mcp"
 robocopy . "%SRC%" /E /NFL /NDL /NJH /NJS /XD dist bin obj .venv __pycache__ .git .vs results refs prebuilt ^
   /XF local.props build_result.txt setup_result.txt package_build.txt publish_result.txt install_result.txt release_result.txt ^
-  claude_config_snippet.json codex_config_snippet.toml publish_to_github.bat commit_message.txt *.user *.suo *.zip *.old* >> "%LOG%" 2>&1
+  claude_config_snippet.json codex_config_snippet.toml gemini_config_snippet.json publish_to_github.bat commit_message.txt *.user *.suo *.zip *.old* >> "%LOG%" 2>&1
 if errorlevel 8 goto fail
 powershell -NoProfile -Command "Compress-Archive -Path '%STAGE%\_src\navisworks-mcp' -DestinationPath '%STAGE%\NavisworksMcp-source.zip' -Force" >> "%LOG%" 2>&1 || goto fail
 rmdir /s /q "%STAGE%\_src"
@@ -81,6 +83,7 @@ exit /b 1
 rem :release <year> - put that year's plugin into the staged bundle: fresh build first, else a verified plugin\prebuilt\<year>.
 :release
 set "Y=%1"
+if "%Y%"=="2024" set "S=21"
 if "%Y%"=="2025" set "S=22"
 if "%Y%"=="2026" set "S=23"
 if "%Y%"=="2027" set "S=24"

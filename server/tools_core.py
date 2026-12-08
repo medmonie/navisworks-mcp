@@ -9,7 +9,7 @@ from pydantic import Field
 import catalog
 from app import (
     DOC_ADDITIVE, DOC_DESTRUCTIVE, READ_ONLY, RGB, VIEW_STATE, ClashStatus, ConditionGroups, FindOperator, MatchBy,
-    PropertyFilter, SearchSetCondition, _dump, _groups, bridge, mcp,
+    PropertyFilter, SearchSetCondition, _dump, _groups, _targets, bridge, mcp,
 )
 
 
@@ -17,7 +17,7 @@ from app import (
 
 @mcp.tool(annotations=READ_ONLY)
 async def ping() -> dict[str, Any]:
-    """Health check. Reports exactly what is wrong if Navisworks 2027 is closed, the plugin is not loaded,
+    """Health check. Reports exactly what is wrong if Navisworks is closed, the plugin is not loaded,
     the bridge is stopped, a modal dialog is blocking, or no document is open. Call this first."""
     health = await bridge.health()
     if not health.get("ok"):
@@ -31,10 +31,10 @@ async def ping() -> dict[str, Any]:
         return out
     state = await bridge.call("get_document_state", timeout_s=8)
     if not state.get("ok"):
-        out.update(status="ui_busy" if state.get("code") in ("UI_THREAD_TIMEOUT", "CLIENT_TIMEOUT") else state.get("code", "error").lower(),
+        out.update(status="ui_busy" if state.get("code") in ("UI_THREAD_TIMEOUT", "CLIENT_TIMEOUT", "BRIDGE_BUSY") else state.get("code", "error").lower(),
                    error=state.get("error"), hint=state.get("hint"))
         return out
-    doc = state["result"]
+    doc = state.get("result") or {}
     out["document"] = doc
     if not doc.get("has_document"):
         out.update(status="no_document", hint="Navisworks is running but no model is open. Ask the user to open an .nwd/.nwf.")
@@ -97,11 +97,13 @@ async def get_selected_items_properties(
     categories: Annotated[list[str] | None, Field(description="Only these property categories (display or internal names).")] = None,
     max_properties_per_item: Annotated[int, Field(ge=1, le=5000)] = 300,
     include_internal_names: bool = False,
+    max_value_chars: Annotated[int, Field(ge=20, le=20000, description="Longer property values are cut to this length.")] = 500,
 ) -> dict[str, Any]:
     """All property categories and values of the items currently selected in Navisworks (capped)."""
     return await bridge.call("get_selected_items_properties", {
         "max_items": max_items, "categories": categories,
         "max_properties_per_item": max_properties_per_item, "include_internal_names": include_internal_names,
+        "max_value_chars": max_value_chars,
     })
 
 
@@ -111,11 +113,13 @@ async def get_item_properties(
     categories: list[str] | None = None,
     max_properties_per_item: Annotated[int, Field(ge=1, le=5000)] = 300,
     include_internal_names: bool = False,
+    max_value_chars: Annotated[int, Field(ge=20, le=20000, description="Longer property values are cut to this length.")] = 500,
 ) -> dict[str, Any]:
     """Properties of specific items by id, without changing the user's selection."""
     return await bridge.call("get_item_properties", {
         "item_ids": item_ids, "max_items": len(item_ids), "categories": categories,
         "max_properties_per_item": max_properties_per_item, "include_internal_names": include_internal_names,
+        "max_value_chars": max_value_chars,
     })
 
 
@@ -129,11 +133,13 @@ async def select_items(
     condition_groups: ConditionGroups = None,
     mode: Literal["replace", "add", "remove", "clear"] = "replace",
     zoom_to: Annotated[bool, Field(description="Zoom the current view to the targets.")] = False,
+    max_targets: Annotated[int | None, Field(ge=1, le=5_000_000, description="Override the target count cap (default 100,000).")] = None,
 ) -> dict[str, Any]:
     """Change the current selection in Navisworks by item ids, InstanceGuids and/or a property filter."""
     return await bridge.call("select_items", {
         "item_ids": item_ids, "instance_guids": instance_guids, "filter": _dump(filter),
         "condition_groups": _groups(condition_groups), "mode": mode, "zoom_to": zoom_to,
+        "max_targets": max_targets,
     })
 
 
@@ -152,14 +158,15 @@ async def set_visibility_and_override(
     color_hex: Annotated[str | None, Field(pattern=r"^#?[0-9A-Fa-f]{6}$", description="For override_color, e.g. '#FF0000'.")] = None,
     color: Annotated[RGB | None, Field(description="Alternative to color_hex.")] = None,
     transparency: Annotated[float | None, Field(ge=0, le=100, description="Percent, for override_transparency.")] = None,
+    max_targets: Annotated[int | None, Field(ge=1, le=5_000_000, description="Override the target count cap (default 200,000).")] = None,
 ) -> dict[str, Any]:
     """Hide, unhide, isolate, or apply colour/transparency overrides to target items (view state only;
-    persists in the file only if the user saves)."""
+    persists in the file only if the user saves). isolate replaces the user's current hidden items (it hides
+    everything else and unhides the targets); unhide_all clears all hiding. Tell the user before isolating if they
+    may have hidden items on purpose."""
     return await bridge.call("set_visibility_and_override", {
-        "action": action, "item_ids": item_ids, "instance_guids": instance_guids, "filter": _dump(filter),
-        "condition_groups": _groups(condition_groups),
-        "use_current_selection": use_current_selection or None, "color_hex": color_hex,
-        "color": _dump(color), "transparency": transparency,
+        "action": action, **_targets(item_ids, instance_guids, filter, condition_groups, use_current_selection),
+        "color_hex": color_hex, "color": _dump(color), "transparency": transparency, "max_targets": max_targets,
     })
 
 

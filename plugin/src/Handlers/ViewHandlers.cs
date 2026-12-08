@@ -160,13 +160,15 @@ namespace NavisworksMcp.Handlers
             if (box == null)
                 throw new RpcException("NO_GEOMETRY", "None of the targets has geometry to zoom to.", "Pick items with has_geometry=true.");
 
-            box = Nw.Pad(box, p.Dbl("padding_percent") ?? 10);
+            double padPct = p.Dbl("padding_percent") ?? 10;
+            if (padPct < 0 || padPct > 500)
+                throw new RpcException("INVALID_PARAMS", "padding_percent must be between 0 and 500.");
+            box = Nw.Pad(box, padPct);
             ZoomTo(doc, box);
 
             if (p.Bool("select", false))
             {
-                var col = new ModelItemCollection();
-                foreach (var t in targets) col.Add(t);
+                var col = Nw.ToCollection(targets);
                 doc.CurrentSelection.CopyFrom(col);
             }
             return new Dictionary<string, object>
@@ -194,6 +196,7 @@ namespace NavisworksMcp.Handlers
 
             var result = new Dictionary<string, object> { { "action", action }, { "units", doc.Units.ToString() } };
             string json;
+            BoundingBox3D zoomBox = null;
             switch (action)
             {
                 case "get":
@@ -205,7 +208,7 @@ namespace NavisworksMcp.Handlers
                     var current = view.GetClippingPlanes();
                     json = !string.IsNullOrEmpty(current) && current.IndexOf("\"Enabled\"", StringComparison.Ordinal) >= 0
                         ? Regex.Replace(current, "\"Enabled\"\\s*:\\s*true", "\"Enabled\":false")
-                        : "{\"Type\":\"ClipPlaneSet\",\"Version\":1,\"Enabled\":false}";
+                        : ClippingOffJson;
                     break;
                 }
 
@@ -217,11 +220,15 @@ namespace NavisworksMcp.Handlers
                     var targets = Nw.ResolveTargets(doc, index, p, notFound, p.Int("max_targets", 200000, 1, 5000000), out resolution);
                     var box = Nw.BoxOf(targets);
                     if (box == null) throw new RpcException("NO_GEOMETRY", "None of the targets has geometry.", "Pick items with has_geometry=true.");
-                    box = Nw.Pad(box, p.Dbl("padding_percent") ?? 10, p.Dbl("min_padding") ?? 0);
+                    double padPct = p.Dbl("padding_percent") ?? 10;
+                    double minPad = p.Dbl("min_padding") ?? 0;
+                    if (padPct < 0 || padPct > 500) throw new RpcException("INVALID_PARAMS", "padding_percent must be between 0 and 500.");
+                    if (minPad < 0) throw new RpcException("INVALID_PARAMS", "min_padding must be >= 0.");
+                    box = Nw.Pad(box, padPct, minPad);
                     result["resolution"] = resolution;
                     result["box"] = Nw.BoxDict(box);
                     json = BoxJson(box);
-                    if (p.Bool("zoom", true)) ZoomTo(doc, Nw.Pad(box, 15));
+                    if (p.Bool("zoom", true)) zoomBox = Nw.Pad(box, 15);
                     break;
                 }
 
@@ -253,12 +260,16 @@ namespace NavisworksMcp.Handlers
             if (!ok)
                 throw new RpcException("SECTION_FAILED", "Navisworks rejected the clipping definition.",
                     "Set a section box by hand, call set_section_box action='get' to see this release's JSON, then use action='raw'.");
+            // Zoom only AFTER clipping succeeds so a failed section box never leaves the camera moved.
+            if (zoomBox != null) ZoomTo(doc, zoomBox);
             result["applied_json"] = json;
             try { result["clipping_json"] = view.GetClippingPlanes(); } catch { }
             return result;
         }
 
-        private static string BoxJson(BoundingBox3D b)
+        internal const string ClippingOffJson = "{\"Type\":\"ClipPlaneSet\",\"Version\":1,\"Enabled\":false}";
+
+        internal static string BoxJson(BoundingBox3D b)
         {
             Func<double, string> f = v => v.ToString("R", CultureInfo.InvariantCulture);
             return "{\"Type\":\"ClipPlaneSet\",\"Version\":1,\"OrientedBox\":{\"Type\":\"OrientedBox3D\",\"Version\":1,\"Box\":[[" +
@@ -287,9 +298,9 @@ namespace NavisworksMcp.Handlers
             var sv = new SavedViewpoint(copy) { DisplayName = name };
             SavedItemOps.Insert(part, parent, sv);
 
-            var path = (folder == null ? "" : folder.Trim('/') + "/") + name;
+            var path = NamePath.Join(folder == null ? null : NamePath.Normalize(folder), name);
             var created = ViewpointHandlers.Flatten(SavedItemOps.Top(part))
-                .LastOrDefault(e => e.Item is SavedViewpoint && string.Equals(e.Path, path, StringComparison.OrdinalIgnoreCase));
+                .LastOrDefault(e => e.Item is SavedViewpoint && NamePath.Same(e.Path, path));
             return new Dictionary<string, object>
             {
                 { "saved", true },

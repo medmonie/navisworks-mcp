@@ -59,7 +59,7 @@ namespace NavisworksMcp.Handlers
                     var e = new TaskEntry
                     {
                         Task = t, Parent = parent, Index = i, Depth = depth, ParentEntry = parentEntry,
-                        Path = parentPath == null ? name : parentPath + "/" + name,
+                        Path = NamePath.Join(parentPath, name),
                         IndexPath = parentIdx.Length == 0 ? i.ToString(CultureInfo.InvariantCulture) : parentIdx + "/" + i
                     };
                     e.IsLeaf = t.Children.Count == 0;
@@ -231,8 +231,9 @@ namespace NavisworksMcp.Handlers
                 // push children last-first so they pop in Selection Tree order
                 foreach (ModelItem child in item.Children.Reverse())
                 {
-                    var childNames = t.Item3.Length < 8 ? t.Item3.Concat(new[] { Nw.Name(child) }).ToArray() : t.Item3;
-                    var ex = t.Item4 ?? (excluded.Contains(Nw.Name(child)) ? Nw.Name(child) : null);
+                    var cname = Nw.Name(child);
+                    var childNames = t.Item3.Length < 8 ? t.Item3.Concat(new[] { cname }).ToArray() : t.Item3;
+                    var ex = t.Item4 ?? (excluded.Contains(cname) ? cname : null);
                     stack.Push(Tuple.Create(child, covered, childNames, ex));
                 }
             }
@@ -255,8 +256,7 @@ namespace NavisworksMcp.Handlers
             }).ToList();
             if (p.Bool("select_in_navisworks", false))
             {
-                var col = new ModelItemCollection();
-                foreach (var i in unattached) col.Add(i);
+                var col = Nw.ToCollection(unattached);
                 doc.CurrentSelection.CopyFrom(col);
                 result["selected"] = col.Count;
             }
@@ -319,7 +319,7 @@ namespace NavisworksMcp.Handlers
                         " is outside parent '" + pe.Path + "' (" + Date(pe.Task.PlannedStartDate) + "-" + Date(pe.Task.PlannedEndDate) + ").");
             }
 
-            int overlapItems = 0;
+            int overlapItems = 0, sharedGroups = 0;
             if (checkOverlaps)
             {
                 // Geometry that two or more leaf tasks animate (often double counting, sometimes intended, e.g. temporary works).
@@ -348,6 +348,7 @@ namespace NavisworksMcp.Handlers
                     int n;
                     pairs[key] = pairs.TryGetValue(key, out n) ? n + 1 : 1;
                 }
+                sharedGroups = pairs.Count;   // counted before the 100-issue cap (audit L12)
                 foreach (var kv in pairs.OrderByDescending(x => x.Value).Take(100))
                     issues.Add(new Dictionary<string, object>
                     {
@@ -363,6 +364,7 @@ namespace NavisworksMcp.Handlers
             result["leaf_task_count"] = tasks.Count(e => e.IsLeaf);
             result["issue_counts"] = counts;
             result["shared_geometry_items"] = overlapItems;
+            result["shared_geometry_task_groups"] = sharedGroups;
             result["issues"] = issues.Skip(offset).Take(limit).Cast<object>().ToList();
             return result;
         }
@@ -393,10 +395,21 @@ namespace NavisworksMcp.Handlers
         {
             if (string.IsNullOrWhiteSpace(reference)) return null;
             var r = reference.Trim();
-            return tasks.FirstOrDefault(e => string.Equals(e.Task.Guid.ToString(), r, StringComparison.OrdinalIgnoreCase))
+            // TimeLiner tasks usually have an empty GUID: never match the all-zero GUID (audit L12).
+            Guid g;
+            bool byGuid = Guid.TryParse(r, out g) && g != Guid.Empty;
+            return (byGuid ? tasks.FirstOrDefault(e => e.Task.Guid == g) : null)
                 ?? tasks.FirstOrDefault(e => string.Equals(e.IndexPath, r, StringComparison.Ordinal))
-                ?? tasks.FirstOrDefault(e => string.Equals(e.Path, r.Trim('/'), StringComparison.OrdinalIgnoreCase))
+                ?? tasks.FirstOrDefault(e => NamePath.Same(e.Path, r))
                 ?? tasks.FirstOrDefault(e => !string.IsNullOrEmpty(e.Task.DisplayId) && string.Equals(e.Task.DisplayId, r, StringComparison.OrdinalIgnoreCase));
+        }
+
+        /// <summary>Parent reference to an existing task: FindTask, else the last task with that name.</summary>
+        private static TaskEntry FindParent(List<TaskEntry> tasks, string reference)
+        {
+            if (string.IsNullOrWhiteSpace(reference)) return null;
+            return FindTask(tasks, reference)
+                ?? tasks.LastOrDefault(e => string.Equals(e.Task.DisplayName, reference.Trim(), StringComparison.OrdinalIgnoreCase));
         }
 
         /// <summary>
@@ -431,6 +444,8 @@ namespace NavisworksMcp.Handlers
             var warnings = new List<string>();
             var planned = new List<Dictionary<string, object>>();
             var built = new List<Tuple<TimelinerTask, string, string>>(); // task, parent ref, key (display id or name)
+            var parentRows = new List<int>();                               // per built row: its parent row in 'built', or -1
+            var rowKeys = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase); // display_id / name -> row in 'built'
 
             for (int r = 0; r < rows.Count; r++)
             {
@@ -467,14 +482,9 @@ namespace NavisworksMcp.Handlers
                 var setRef = row.Str("set");
                 if (setRef != null)
                 {
-                    var hit = setEntries.FirstOrDefault(e => string.Equals(e.Path, setRef.Trim('/'), StringComparison.OrdinalIgnoreCase))
-                              ?? setEntries.FirstOrDefault(e => string.Equals(e.Item.Guid.ToString(), setRef, StringComparison.OrdinalIgnoreCase));
-                    if (hit == null)
-                    {
-                        var byName = setEntries.Where(e => string.Equals(e.Item.DisplayName, setRef, StringComparison.OrdinalIgnoreCase)).ToList();
-                        if (byName.Count > 1) errors.Add(label + ": " + byName.Count + " sets are named '" + setRef + "'; use the full path.");
-                        hit = byName.Count == 1 ? byName[0] : null;
-                    }
+                    List<ViewpointHandlers.SavedEntry> ambiguous;
+                    var hit = ViewpointHandlers.FindSet(setEntries, setRef, out ambiguous);
+                    if (ambiguous != null) errors.Add(label + ": " + ambiguous.Count + " sets are named '" + setRef + "'; use the full path.");
                     if (hit == null) errors.Add(label + ": set '" + setRef + "' not found.");
                     else
                     {
@@ -495,9 +505,23 @@ namespace NavisworksMcp.Handlers
                 else warnings.Add(label + ": no set given; the task is created without attached items.");
 
                 var parentRef = row.Str("parent") ?? row.Str("parent_display_id");
+                // An earlier row of this call wins over an existing task: schedule ids are often plain numbers ("3"),
+                // which FindTask would read as the index path of the 4th existing top-level task. A parent that is
+                // neither is an error here, in the dry run, instead of a task silently created at the top level.
+                int parentRow = -1;
+                if (parentRef != null && !rowKeys.TryGetValue(parentRef.Trim(), out parentRow))
+                {
+                    parentRow = -1;
+                    if (FindParent(existing, parentRef) == null)
+                        errors.Add(label + ": parent '" + parentRef + "' is neither an earlier row (display_id or name) nor an existing task.");
+                }
                 info["parent"] = parentRef ?? (rootEntry != null ? rootEntry.Path : null);
                 planned.Add(info);
                 built.Add(Tuple.Create(task, parentRef, row.Str("display_id") ?? name));
+                parentRows.Add(parentRow);
+                var rowId = row.Str("display_id");
+                if (rowId != null && !rowKeys.ContainsKey(rowId)) rowKeys[rowId] = built.Count - 1;
+                if (!rowKeys.ContainsKey(name.Trim())) rowKeys[name.Trim()] = built.Count - 1;
             }
 
             var result = new Dictionary<string, object>
@@ -517,98 +541,66 @@ namespace NavisworksMcp.Handlers
                 return result;
             }
 
-            // Strategy (live-tested on 2027): "transaction" wraps the edits in a document transaction so the TimeLiner
-            // window and the file save see them; "copy_from" rebuilds the whole task list in one TasksCopyFrom call.
-            var strategy = (p.Str("write_strategy") ?? "transaction").ToLowerInvariant();
-            result["write_strategy"] = strategy;
+            // Edits run inside one document transaction: without it the TimeLiner window keeps its own copy and the
+            // tasks are not saved (live-tested on 2024 and 2027). The other write strategies were removed (audit M9).
             int created = 0;
-            if (strategy == "copy_from")
+            // Index path of every task created by this call. TaskAddCopy appends, so a new task's position is its
+            // parent's child count before the add; a later row finds its parent row by that path (not by name).
+            var createdPaths = new string[built.Count];
+            using (var tx = doc.BeginTransaction("MCP: create TimeLiner tasks"))
             {
-                // Build the new tasks in memory (children inside parents), then replace the root list with
-                // existing roots + new roots. Parent refs to existing tasks are attached in memory to copies.
-                var roots = new List<TimelinerTask>();
-                foreach (SavedItem si in tl.Tasks)
+                try
                 {
-                    var t = si as TimelinerTask;
-                    if (t != null) roots.Add(t.CreateCopy());
-                }
-                var byKey = new Dictionary<string, TimelinerTask>(StringComparer.OrdinalIgnoreCase);
-                foreach (var b in built)
-                {
-                    TimelinerTask parentTask = null;
-                    var pref = b.Item2 ?? (rootEntry != null ? rootEntry.IndexPath : null);
-                    if (pref != null && !byKey.TryGetValue(pref, out parentTask))
+                    for (int i = 0; i < built.Count; i++)
                     {
-                        // existing task: walk the copied roots by index path / path / display id
-                        parentTask = FindInCopies(roots, pref);
-                        if (parentTask == null) warnings.Add("Parent '" + pref + "' of '" + b.Item1.DisplayName + "' not found; created at the top level.");
+                        var b = built[i];
+                        bool wantsParent = parentRows[i] >= 0 || b.Item2 != null || rootEntry != null;
+                        TaskEntry pe = null;
+                        if (wantsParent)
+                        {
+                            var now = Flatten(tl);   // live objects: saved items are replaced by every edit
+                            if (parentRows[i] >= 0)
+                            {
+                                var parentPath = createdPaths[parentRows[i]];
+                                pe = now.FirstOrDefault(e => e.IndexPath == parentPath);
+                            }
+                            else if (b.Item2 != null) pe = FindParent(now, b.Item2);
+                            else pe = now.FirstOrDefault(e => e.IndexPath == rootEntry.IndexPath);
+                            if (pe == null)
+                                throw new RpcException("STALE_OBJECT",
+                                    "The parent of '" + b.Item1.DisplayName + "' could not be found again while writing.",
+                                    "The TimeLiner task list changed during the call; check it with list_timeliner_tasks.");
+                        }
+                        if (pe == null)
+                        {
+                            createdPaths[i] = tl.Tasks.Count.ToString(CultureInfo.InvariantCulture);
+                            tl.TaskAddCopy(b.Item1);
+                        }
+                        else
+                        {
+                            createdPaths[i] = pe.IndexPath + "/" + pe.Task.Children.Count.ToString(CultureInfo.InvariantCulture);
+                            tl.TaskAddCopy(pe.Task, b.Item1);
+                        }
+                        created++;
                     }
-                    if (parentTask == null) roots.Add(b.Item1);
-                    else parentTask.Children.Add(b.Item1);
-                    byKey[b.Item3] = b.Item1;
-                    if (!byKey.ContainsKey(b.Item1.DisplayName)) byKey[b.Item1.DisplayName] = b.Item1;
-                    created++;
                 }
-                using (var tx = doc.BeginTransaction("MCP: create TimeLiner tasks"))
+                catch (Exception ex)
                 {
-                    tl.TasksCopyFrom(roots.Cast<SavedItem>());
+                    if (created == 0) throw;
+                    throw new RpcException("PARTIAL_WRITE",
+                        created + " of " + built.Count + " tasks were created before the write failed: " + ex.Message,
+                        "Undo in Navisworks (Ctrl+Z) or delete_timeliner_tasks removes them; fix the cause, then retry.");
+                }
+                finally
+                {
+                    // Navisworks requires Commit on every transaction, also after a failure (there is no rollback).
                     tx.Commit();
                 }
             }
-            else
-            {
-                using (var tx = strategy == "transaction" ? doc.BeginTransaction("MCP: create TimeLiner tasks") : null)
-                {
-                    foreach (var b in built)
-                    {
-                        GroupItem parent = rootEntry != null ? (GroupItem)rootEntry.Task : null;
-                        if (b.Item2 != null)
-                        {
-                            var now = Flatten(tl);
-                            var pe = FindTask(now, b.Item2) ?? now.LastOrDefault(e => string.Equals(e.Task.DisplayName, b.Item2, StringComparison.OrdinalIgnoreCase));
-                            if (pe == null) { warnings.Add("Parent '" + b.Item2 + "' of '" + b.Item1.DisplayName + "' not found; created at the top level."); }
-                            else parent = pe.Task;
-                        }
-                        if (parent == null) tl.TaskAddCopy(b.Item1);
-                        else tl.TaskAddCopy(parent, b.Item1);
-                        created++;
-                    }
-                    if (tx != null) tx.Commit();
-                }
-            }
+
             result["created"] = created;
             result["warnings"] = warnings.Take(200).ToList();
             return result;
-        }
-
-        private static TimelinerTask FindInCopies(List<TimelinerTask> roots, string reference)
-        {
-            var r = reference.Trim();
-            Func<TimelinerTask, string, string, TimelinerTask> walk = null;
-            walk = (t, path, idx) =>
-            {
-                if (string.Equals(idx, r, StringComparison.Ordinal) || string.Equals(path, r.Trim('/'), StringComparison.OrdinalIgnoreCase) ||
-                    (!string.IsNullOrEmpty(t.DisplayId) && string.Equals(t.DisplayId, r, StringComparison.OrdinalIgnoreCase)))
-                    return t;
-                int i = 0;
-                foreach (SavedItem c in t.Children)
-                {
-                    var ct = c as TimelinerTask;
-                    if (ct != null)
-                    {
-                        var hit = walk(ct, path + "/" + ct.DisplayName, idx + "/" + i);
-                        if (hit != null) return hit;
-                    }
-                    i++;
-                }
-                return null;
-            };
-            for (int i = 0; i < roots.Count; i++)
-            {
-                var hit = walk(roots[i], roots[i].DisplayName, i.ToString(CultureInfo.InvariantCulture));
-                if (hit != null) return hit;
-            }
-            return null;
         }
 
         // ================================================================== delete_timeliner_tasks
@@ -628,30 +620,54 @@ namespace NavisworksMcp.Handlers
                 var e = FindTask(all, r);
                 if (e == null) missing.Add(r); else if (!hits.Contains(e)) hits.Add(e);
             }
-            int contained = hits.Sum(h => all.Count(x => x.IndexPath.StartsWith(h.IndexPath + "/", StringComparison.Ordinal)));
+            // Drop hits that are already descendants of another hit so child counts and deletions are not double-counted.
+            var topHits = hits.Where(h => !hits.Any(other => other != h && h.IndexPath.StartsWith(other.IndexPath + "/", StringComparison.Ordinal))).ToList();
+            int contained = topHits.Sum(h => all.Count(x => x.IndexPath.StartsWith(h.IndexPath + "/", StringComparison.Ordinal)));
             var result = new Dictionary<string, object>
             {
-                { "tasks", hits.Select(h => (object)h.Path).ToList() }, { "not_found", missing }, { "child_tasks_also_deleted", contained }
+                { "tasks", topHits.Select(h => (object)h.Path).ToList() }, { "not_found", missing }, { "child_tasks_also_deleted", contained }
             };
+            if (p.Bool("dry_run", false)) { result["dry_run"] = true; return result; }
             if (!p.Bool("confirm", false))
                 throw new RpcException("CONFIRMATION_REQUIRED",
-                    "Deleting " + hits.Count + " task(s)" + (contained > 0 ? " and " + contained + " child task(s)" : "") + " needs confirmation.",
+                    "Deleting " + topHits.Count + " task(s)" + (contained > 0 ? " and " + contained + " child task(s)" : "") + " needs confirmation.",
                     "Ask the user, then call again with confirm=true. Ctrl+Z in Navisworks can undo it.");
             // Delete deepest / last first (by index path; tasks have no GUIDs) so earlier indexes stay valid.
-            var order = hits.Select(h => h.IndexPath).OrderByDescending(x => x.Split('/').Length)
+            var order = topHits.Select(h => h.IndexPath).OrderByDescending(x => x.Split('/').Length)
                 .ThenByDescending(x => x, Comparer<string>.Create(ComparePaths)).ToList();
+            int before = all.Count;
+            int deleted = 0;
             using (var tx = doc.BeginTransaction("MCP: delete TimeLiner tasks"))
             {
-                foreach (var ip in order)
+                try
                 {
-                    var now = Flatten(tl).FirstOrDefault(x => x.IndexPath == ip);
-                    if (now == null) continue;
-                    if (now.Parent == null) tl.TaskRemoveAt(now.Index);
-                    else tl.TaskRemoveAt(now.Parent, now.Index);
+                    foreach (var ip in order)
+                    {
+                        var now = Flatten(tl).FirstOrDefault(x => x.IndexPath == ip);
+                        if (now == null) continue;
+                        if (now.Parent == null) tl.TaskRemoveAt(now.Index);
+                        else tl.TaskRemoveAt(now.Parent, now.Index);
+                        deleted++;
+                    }
                 }
-                tx.Commit();
+                catch (Exception ex)
+                {
+                    if (deleted == 0) throw;
+                    throw new RpcException("PARTIAL_WRITE",
+                        deleted + " of " + order.Count + " tasks were deleted before the write failed: " + ex.Message,
+                        "Undo in Navisworks (Ctrl+Z) restores them.");
+                }
+                finally
+                {
+                    // Navisworks requires Commit on every transaction, also after a failure (there is no rollback).
+                    tx.Commit();
+                }
             }
-            result["deleted"] = hits.Count;
+            result["deleted"] = deleted;
+            int removed = before - Flatten(tl).Count;   // checked, not assumed (incl. child tasks)
+            result["tasks_removed_total"] = removed;
+            if (removed != topHits.Count + contained)
+                result["warning"] = "Expected " + (topHits.Count + contained) + " tasks to be removed, " + removed + " were.";
             return result;
         }
 
@@ -683,6 +699,7 @@ namespace NavisworksMcp.Handlers
             var doc = Nw.RequireDocument();
             var tl = Tl(doc);
             var list = new List<object>();
+            var allTasks = Flatten(tl);
             foreach (SavedItem si in tl.DataSources)
             {
                 var ds = si as TimelinerDataSource;
@@ -699,7 +716,7 @@ namespace NavisworksMcp.Handlers
                     { "actual_start", Field(() => ds.TaskActualStartField) }, { "actual_end", Field(() => ds.TaskActualEndField) },
                     { "task_type", Field(() => ds.TaskTypeField) }, { "sync_id", Field(() => ds.TaskSynchronizationIdField) }
                 };
-                d["linked_tasks"] = Flatten(tl).Count(e => string.Equals(e.Task.DataSourceName, ds.DisplayName, StringComparison.OrdinalIgnoreCase));
+                d["linked_tasks"] = allTasks.Count(e => string.Equals(e.Task.DataSourceName, ds.DisplayName, StringComparison.OrdinalIgnoreCase));
                 list.Add(d);
             }
             return new Dictionary<string, object>

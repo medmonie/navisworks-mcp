@@ -31,6 +31,7 @@ tests/results/
 # Machine-specific client configs (written by setup_server.bat / tools/write_client_configs.py)
 claude_config_snippet.json
 codex_config_snippet.toml
+gemini_config_snippet.json
 
 # Autodesk reference DLLs: never committed (licensed; the build uses the local Navisworks install)
 refs/

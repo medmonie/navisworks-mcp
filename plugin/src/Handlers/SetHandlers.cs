@@ -81,9 +81,9 @@ namespace NavisworksMcp.Handlers
 
         private static Dictionary<string, object> Created(Document doc, string folderPath, string name)
         {
-            var path = (folderPath == null ? "" : folderPath.Trim('/') + "/") + name;
+            var path = NamePath.Join(folderPath == null ? null : NamePath.Normalize(folderPath), name);
             var created = ViewpointHandlers.Flatten(SavedItemOps.Top(doc.SelectionSets))
-                .FirstOrDefault(e => e.Item is SelectionSet && string.Equals(e.Path, path, StringComparison.OrdinalIgnoreCase));
+                .FirstOrDefault(e => e.Item is SelectionSet && NamePath.Same(e.Path, path));
             return new Dictionary<string, object>
             {
                 { "created", true }, { "path", created != null ? created.Path : path },
@@ -145,8 +145,7 @@ namespace NavisworksMcp.Handlers
             if (p.Bool("dry_run", false)) return result;
 
             var parent = PrepareTarget(doc, p, name);
-            var col = new ModelItemCollection();
-            foreach (var t in targets) col.Add(t);
+            var col = Nw.ToCollection(targets);
             var set = new SelectionSet(col) { DisplayName = name };
             SavedItemOps.Insert(doc.SelectionSets, parent, set);
             foreach (var kv in Created(doc, p.Str("folder"), name)) result[kv.Key] = kv.Value;
@@ -162,7 +161,7 @@ namespace NavisworksMcp.Handlers
             var newName = p.RequireStr("new_name");
             var siblings = e.Parent == null ? SavedItemOps.Top(doc.SelectionSets) : e.Parent.Children;
             foreach (SavedItem s in siblings)
-                if (!ReferenceEquals(s, e.Item) && string.Equals(s.DisplayName, newName, StringComparison.OrdinalIgnoreCase))
+                if (s != e.Item && s.Guid != e.Item.Guid && string.Equals(s.DisplayName, newName, StringComparison.OrdinalIgnoreCase))
                     throw new RpcException("ALREADY_EXISTS", "'" + newName + "' already exists in that folder.");
             var old = e.Path;
             SavedItemOps.Rename(doc.SelectionSets, e.Item, newName);
@@ -174,16 +173,32 @@ namespace NavisworksMcp.Handlers
             var doc = Nw.RequireDocument();
             var e = FindSet(doc, p, false);
             var target = p.Str("target_folder");
-            GroupItem newParent = target == null ? null : SavedItemOps.EnsureFolder(doc.SelectionSets, target, p.Bool("create_folder", true));
-            if (newParent != null && e.Item.IsGroup)
+            // Validate self/descendant containment BEFORE EnsureFolder so a rejected move never creates folders.
+            if (target != null && e.Item.IsGroup)
             {
-                var targetPath = ViewpointHandlers.Flatten(SavedItemOps.Top(doc.SelectionSets))
-                    .First(x => ReferenceEquals(x.Item, newParent) || x.Item.Guid == newParent.Guid).Path;
-                if (targetPath.Equals(e.Path, StringComparison.OrdinalIgnoreCase) || targetPath.StartsWith(e.Path + "/", StringComparison.OrdinalIgnoreCase))
+                var normTarget = NamePath.Normalize(target);
+                if (NamePath.IsAtOrUnder(normTarget, e.Path))
                     throw new RpcException("INVALID_PARAMS", "A folder cannot be moved into itself.");
             }
-            SavedItemOps.Move(doc.SelectionSets, e, newParent);
-            return new Dictionary<string, object> { { "moved", e.Path }, { "to_folder", target ?? "(top level)" } };
+            GroupItem newParent = target == null ? null : SavedItemOps.EnsureFolder(doc.SelectionSets, target, p.Bool("create_folder", true));
+            // EnsureFolder may have modified the tree; re-resolve the source entry so its index and reference are live.
+            var movedGuid = e.Item.Guid;
+            var movedPath = e.Path;
+            var live = ViewpointHandlers.Flatten(SavedItemOps.Top(doc.SelectionSets))
+                .FirstOrDefault(x => (movedGuid != Guid.Empty && x.Item.Guid == movedGuid) || NamePath.Same(x.Path, movedPath));
+            if (live == null)
+                throw new RpcException("STALE_OBJECT", "The set '" + movedPath + "' could not be found after preparing the target folder.");
+            if (newParent != null && live.Item.IsGroup)
+            {
+                // also on the resolved folder: the text check above cannot see every way a folder can be named
+                var resolved = ViewpointHandlers.Flatten(SavedItemOps.Top(doc.SelectionSets))
+                    .FirstOrDefault(x => ReferenceEquals(x.Item, newParent) || x.Item.Guid == newParent.Guid);
+                if (resolved != null && (resolved.Path.Equals(live.Path, StringComparison.OrdinalIgnoreCase) ||
+                                         resolved.Path.StartsWith(live.Path + "/", StringComparison.OrdinalIgnoreCase)))
+                    throw new RpcException("INVALID_PARAMS", "A folder cannot be moved into itself.");
+            }
+            SavedItemOps.Move(doc.SelectionSets, live, newParent);
+            return new Dictionary<string, object> { { "moved", movedPath }, { "to_folder", target ?? "(top level)" } };
         }
 
         public static object DeleteSet(Params p)

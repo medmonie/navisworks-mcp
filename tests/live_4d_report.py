@@ -17,6 +17,9 @@ sys.path.insert(0, str(ROOT.parent / "server"))
 import tools_4d  # noqa: E402
 
 OUT = ROOT / "results" / "4d"
+# 1.3.0 restricts file tools to allowed folders; the test results folder is allowed for this run only.
+import os  # noqa: E402
+os.environ["NAVISWORKS_MCP_ALLOWED_DIRS"] = str(ROOT / "results")
 STAMP = time.strftime("%H%M%S")
 ok = True
 

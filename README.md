@@ -1,8 +1,9 @@
 # Navisworks MCP bridge
 
-Lets Claude (Desktop / Code) and ChatGPT desktop / Codex inspect and control a **live Autodesk Navisworks Manage**
-session over the Model Context Protocol: model tree and properties, search, selection, visibility, snapshots, section
-boxes, viewpoints, sets, model QA, and the full Clash Detective loop (author tests, run, group, triage, report).
+Lets Claude (Desktop / Code), ChatGPT desktop / Codex and Gemini (Gemini CLI / Antigravity) inspect and control a
+**live Autodesk Navisworks Manage** session over the Model Context Protocol: model tree and properties, search,
+selection, visibility, snapshots, section boxes, viewpoints, sets, model QA, and the full Clash Detective loop (author
+tests, run, group, triage, report).
 
 Same layout and tooling as the Revit and Civil 3D MCPs: a plugin inside the host application, a one-file server exe,
 `*.bat` scripts that log to `*_result.txt`, and an installer zip in `dist\`.
@@ -23,7 +24,7 @@ Unzip `NavisworksMcp.zip`, run `install.bat` (no admin rights). See `INSTALL.txt
 | Step | Script | Log |
 |---|---|---|
 | One-time: Python venv with the pinned MCP SDK, dev client snippets | `setup_server.bat` | `setup_result.txt` |
-| Build the plugin for each installed Navisworks Manage (2027/2026/2025) and deploy it as a per-user bundle; copies the API DLLs to `refs\<year>\` | `build.bat` | `build_result.txt` |
+| Build the plugin for each installed Navisworks Manage (2027/2026/2025/2024) and deploy it as a per-user bundle; copies the API DLLs to `refs\<year>\` | `build.bat` | `build_result.txt` |
 | Offline test of the server against a fake bridge | `tests\run_smoke_test.bat` | `tests\results\smoke_test.txt` |
 | Live test against Navisworks with a model open (read + view state) | `tests\run_live_bridge.bat` | `tests\results\live_bridge.txt` |
 | Live test including document writes (unsaved test sets / viewpoint / clash test) | `tests\run_live_write.bat` | `tests\results\live_write.txt` |
@@ -53,7 +54,15 @@ tests/                  fake_bridge.py, live_bridge.py, run_*.bat → tests/resu
 
 Plugin deployment: Navisworks has no `.addin` manifest. The plugin ships as an Autodesk bundle,
 `%APPDATA%\Autodesk\ApplicationPlugins\NavisworksMcp.bundle\PackageContents.xml` + `Contents\v24\NavisworksMcpPlugin.dll`
-(series Nw24 = 2027, Nw23 = 2026, Nw22 = 2025), per user, no admin rights.
+(series Nw24 = 2027, Nw23 = 2026, Nw22 = 2025, Nw21 = 2024), per user, no admin rights. One bundle holds every
+built version side by side; each Navisworks loads its own. Run one Navisworks at a time: the first one opened owns the
+bridge port (48027), a second instance logs that the port is taken and stays without the bridge.
+
+**Navisworks 2024** (verified live on 21.4, the same suites as 2027: read 28/28, write 53/53, Phase 3/4 109/109, 4D):
+all 53 tools work. API differences are isolated in `plugin/src/Handlers/Compat.cs` (built with `NAVISWORKS2024`):
+clash Assigned To / Approved By and comment authors are plain text in 2024, status edits carry no user, and there is no
+clash-test priority or 64-bit property type (templates from 2025+ convert such values to Int32/Double). Models saved by
+a newer Navisworks do not open in 2024.
 
 ## Tools
 
@@ -109,7 +118,7 @@ or `NAVISWORKS_MCP_REPORT_DIR` is set.
 | `export_template` / `import_template` | 3 | files / document | search sets (exact native conditions) + clash tests (type, tolerance, A/B set links) as portable JSON; import defaults to `dry_run` |
 | `save_document_as` | 3 | files | Save As a **new** .nwf/.nwd; never overwrites any file or the open file; needs `confirm=true` |
 | `list_timeliner_tasks` | 4 | read | task tree with dates, type, progress and what each task is attached to |
-| `find_unattached_items` | 4 | read | geometry no active task schedules, summary by level > category, attached % |
+| `find_unattached_items` | 4 | read / view | geometry no active task schedules, summary by level > category, attached %; optional `select_in_navisworks` |
 | `check_task_links` | 4 | read | no / empty attachments, unknown task types, missing dates, children outside parent dates, geometry shared by tasks |
 | `create_tasks_from_sets` / `create_tasks_from_csv` | 4 | document | one task per set, or schedule rows from P6/MSP/Excel CSV (headers auto-detected, any date format); `dry_run` by default; any invalid row → nothing created |
 | `delete_timeliner_tasks` | 4 | document | with child tasks; needs `confirm=true` |
@@ -165,6 +174,51 @@ appended, removed or reloaded. InstanceGuids are returned too where the source a
 | `UI_THREAD_TIMEOUT` | Navisworks busy (loading/rendering/clash run). Retry or raise `uiTimeoutMs` |
 | `UNSUPPORTED` from a tool | that API member differs in this release: run `probe_api` (or `tests\run_live_bridge.bat`) and report `tests\results\probe_api.json` |
 
+## MCP clients (1.5.0)
+
+`install.bat` adds the server to every client it finds, keeps the other servers and settings in each file, and backs
+the file up first; `uninstall.bat` removes the entry again.
+
+| Client | File | Notes |
+|---|---|---|
+| Claude Desktop | `claude_desktop_config.json` (every copy the installed app reads) | |
+| Codex / ChatGPT desktop | `~/.codex/config.toml` | `tool_timeout_sec = 3600` (their default is 60 s) |
+| Gemini CLI | `~/.gemini/settings.json` (`%GEMINI_CLI_HOME%\.gemini\` when set) | `"timeout": 3600000` ms (default 10 min); a timeout you set is kept |
+| Google Antigravity | `~/.gemini/config/mcp_config.json`, and `~/.gemini/antigravity/mcp_config.json` of earlier releases | |
+
+By hand: copy "navisworks" from the snippet next to the installed server (`%LOCALAPPDATA%\NavisworksMcpBridge\`), or
+for Gemini CLI run `gemini mcp add navisworks "<path of navisworks-mcp-server.exe>"`.
+
+## Item ids, names and approvals (1.4.0)
+
+- **Item ids** (`m0/3/1`) are positions in the Selection Tree. If the model changes (append, remove, reload, refresh,
+  another file) after ids were returned, calls that pass them are refused with `STALE_IDS`: re-run the query.
+- **Names containing '/'** are written with `\/` in paths (`Zones/Ducts\/Supply` is the set "Ducts/Supply" in folder
+  "Zones"). The unescaped form is still accepted when it is unambiguous.
+- **equals on numbers:** `value: "300"` matches a length shown as `300 mm`; search sets saved with
+  `create_search_set` keep Navisworks' own comparison (use `contains` there for numbers with units).
+- **Approvals:** clients that support MCP elicitation ask you before every change made with `confirm=true`. From
+  1.5.0 this is decided on the arguments as the tool receives them, so `"true"`, `1` or a stray `dry_run` cannot skip
+  the question.
+- **Release builds** install the exact, hash-checked dependency set in `server\requirements-lock.txt`.
+
+## File folders (1.3.0)
+
+Tools that read or write files (`create_tasks_from_csv`, `import_template`, `export_template`, `export_clash_report`,
+`export_4d_qa_report`, `save_document_as`) only use:
+
+- `Documents\NavisworksMcp` (relative names are created there; reports default to `Documents\NavisworksMcp\reports`),
+- the folder of the document open in Navisworks,
+- folders you add to `%LOCALAPPDATA%\NavisworksMcp\config.json`:
+
+```json
+{ "allowedFolders": ["D:\\Projects\\Tower A\\Coordination", "\\\\fileserver\\bim\\exports"] }
+```
+
+Network (UNC) paths are refused unless listed there. Anything else returns `PATH_NOT_ALLOWED` with the allowed list.
+`attach_link` hyperlinks must be `http(s)` addresses or existing local files/folders; from 1.5.0 a local target must
+lie in the folders above, and programs and scripts (.exe, .bat, .cmd, .ps1, .vbs, .js, .msi, .lnk ...) are never linked.
+The plugin keeps `allowedFolders` and any other key of your own when it rewrites config.json.
 
 ## Licence
 

@@ -20,7 +20,7 @@ namespace NavisworksMcp.Handlers
         {
             if (string.IsNullOrEmpty(s)) return CommentStatus.New;
             CommentStatus st;
-            if (Enum.TryParse(s, true, out st)) return st;
+            if (Nw.TryParseEnumName(s, out st)) return st;
             throw new RpcException("INVALID_PARAMS", "Unknown comment status '" + s + "'.", "Use: new, active, approved, resolved.");
         }
 
@@ -30,19 +30,11 @@ namespace NavisworksMcp.Handlers
             {
                 { "body", c.Body },
                 { "status", c.Status.ToString().ToLowerInvariant() },
-                { "author", c.Author != null ? c.Author.DisplayName : null }
+                { "author", Compat.AuthorOf(c) }
             };
             try { d["id"] = c.Id.ToString(CultureInfo.InvariantCulture); } catch { }
             try { d["created"] = c.CreationDate.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture); } catch { }
             return d;
-        }
-
-        private static List<object> DescribeAll(CommentCollection cc)
-        {
-            var list = new List<object>();
-            if (cc == null) return list;
-            foreach (Comment c in cc) list.Add(Describe(c));
-            return list;
         }
 
         private sealed class Target
@@ -96,11 +88,11 @@ namespace NavisworksMcp.Handlers
             if (body.Length > 4000) throw new RpcException("INVALID_PARAMS", "Comment body is limited to 4000 characters.");
             var status = ParseStatus(p.Str("status"));
             var t = Resolve(doc, p);
-            var author = new Assignee(p.Str("author") ?? Environment.UserName);
+            var author = p.Str("author") ?? Environment.UserName;
 
             Comment comment;
-            try { comment = doc.CreateCommentWithUniqueId(body, status, author); }
-            catch { comment = new Comment(body, status, author); }
+            try { comment = Compat.UniqueComment(doc, body, status, author); }
+            catch { comment = Compat.NewComment(body, status, author); }
 
             if (t.Kind == "viewpoint") doc.SavedViewpoints.AddComment(t.Item, comment);
             else if (t.Kind == "set") doc.SelectionSets.AddComment(t.Item, comment);

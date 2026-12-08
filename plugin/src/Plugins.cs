@@ -13,7 +13,7 @@ namespace NavisworksMcp
     /// </summary>
     [Plugin("NavisworksMcp.Bridge", "MCPB",
         DisplayName = "MCP Bridge",
-        ToolTip = "Start / stop the local MCP bridge that lets Claude or ChatGPT inspect and control this Navisworks session (127.0.0.1 only).")]
+        ToolTip = "Start / stop the local MCP bridge that lets Claude, ChatGPT/Codex or Gemini inspect and control this Navisworks session (127.0.0.1 only).")]
     [AddInPlugin(AddInLocation.AddIn)]
     public class BridgeAddIn : AddInPlugin
     {
@@ -67,6 +67,7 @@ namespace NavisworksMcp
         public override void OnUnloading()
         {
             try { BridgeHost.Stop(); } catch { }
+            try { IdGeneration.Unhook(); } catch { }
         }
     }
 

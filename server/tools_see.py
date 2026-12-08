@@ -7,11 +7,11 @@ import json
 from typing import Annotated, Any, Literal
 
 from mcp.server.fastmcp import Image
-from mcp.types import TextContent
+from mcp.types import CallToolResult, TextContent
 from pydantic import BaseModel, Field
 
 from app import (
-    DOC_ADDITIVE, READ_ONLY, VIEW_STATE, ConditionGroups, PropertyFilter, _dump, _groups, bridge, mcp,
+    DOC_ADDITIVE, READ_ONLY, VIEW_STATE, ConditionGroups, PropertyFilter, PropertyRef, _dump, _groups, _targets, bridge, mcp,
 )
 
 
@@ -19,19 +19,6 @@ class XYZ(BaseModel):
     x: float
     y: float
     z: float
-
-
-class PropertyRef(BaseModel):
-    category: str
-    property: str
-    match_by: Literal["display_name", "internal_name"] = "display_name"
-
-
-def _targets(item_ids, instance_guids, filter, condition_groups, use_current_selection) -> dict[str, Any]:
-    return {
-        "item_ids": item_ids, "instance_guids": instance_guids, "filter": _dump(filter),
-        "condition_groups": _groups(condition_groups), "use_current_selection": use_current_selection or None,
-    }
 
 
 # ======================================================================== phase 0
@@ -60,11 +47,25 @@ async def capture_view_image(
         "width": width, "height": height, "format": format, "quality": quality, "include_overlay": include_overlay,
     })
     if not res.get("ok"):
-        return [TextContent(type="text", text=json.dumps(res, indent=2))]
-    r = res["result"]
-    data = base64.b64decode(r.pop("data_base64"))
+        # No output schema on this tool (it returns an image), so the error result is built here.
+        return CallToolResult(content=[TextContent(type="text", text=json.dumps(res, indent=2))],
+                              structuredContent=res, isError=True)
+    r = res.get("result")
+    if not isinstance(r, dict):
+        failed = {"ok": False, "code": "BRIDGE_ERROR", "error": "The bridge returned no image result object."}
+        return CallToolResult(content=[TextContent(type="text", text=json.dumps(failed, indent=2))],
+                              structuredContent=failed, isError=True)
+    try:
+        raw_b64 = r.pop("data_base64")
+        if not isinstance(raw_b64, str):
+            raise ValueError("data_base64 is not a string")
+        data = base64.b64decode(raw_b64, validate=True)
+    except (KeyError, ValueError) as exc:
+        failed = {"ok": False, "code": "BRIDGE_ERROR", "error": f"The bridge returned no usable image data ({exc!r})."}
+        return CallToolResult(content=[TextContent(type="text", text=json.dumps(failed, indent=2))],
+                              structuredContent=failed, isError=True)
     meta = {"ok": True, **r, "elapsed_ms": res.get("elapsed_ms")}
-    return [Image(data=data, format="png" if r["mime_type"] == "image/png" else "jpeg"),
+    return [Image(data=data, format="png" if r.get("mime_type") == "image/png" else "jpeg"),
             TextContent(type="text", text=json.dumps(meta))]
 
 
@@ -78,12 +79,13 @@ async def get_item_bounding_box(
     include_grid: Annotated[bool, Field(description="Closest grid intersection + level of each item's centre.")] = True,
     include_paths: bool = False,
     max_items: Annotated[int, Field(ge=1, le=1000)] = 100,
+    max_targets: Annotated[int | None, Field(ge=1, le=5_000_000, description="Override the target count cap (default 200,000).")] = None,
 ) -> dict[str, Any]:
     """Bounding box (min/max/centre/size, document units) and grid/level location ("C-4 : Level 03") per item,
     plus the combined box of all targets."""
     return await bridge.call("get_item_bounding_box", {
         **_targets(item_ids, instance_guids, filter, condition_groups, use_current_selection),
-        "include_grid": include_grid, "include_paths": include_paths, "max_items": max_items,
+        "include_grid": include_grid, "include_paths": include_paths, "max_items": max_items, "max_targets": max_targets,
     })
 
 
@@ -96,11 +98,12 @@ async def zoom_to_items(
     use_current_selection: bool = False,
     padding_percent: Annotated[float, Field(ge=0, le=500)] = 10,
     select: Annotated[bool, Field(description="Also make the targets the current selection.")] = False,
+    max_targets: Annotated[int | None, Field(ge=1, le=5_000_000, description="Override the target count cap (default 200,000).")] = None,
 ) -> dict[str, Any]:
     """Zoom the current view to fit the targets."""
     return await bridge.call("zoom_to_items", {
         **_targets(item_ids, instance_guids, filter, condition_groups, use_current_selection),
-        "padding_percent": padding_percent, "select": select,
+        "padding_percent": padding_percent, "select": select, "max_targets": max_targets,
     })
 
 
@@ -119,12 +122,13 @@ async def set_section_box(
     min: Annotated[XYZ | None, Field(description="For action='box' (document units).")] = None,
     max: Annotated[XYZ | None, Field(description="For action='box' (document units).")] = None,
     clip_json: Annotated[str | None, Field(description="For action='raw': a clipping definition as returned by action='get'.")] = None,
+    max_targets: Annotated[int | None, Field(ge=1, le=5_000_000, description="Override the target count cap (default 200,000).")] = None,
 ) -> dict[str, Any]:
     """Section box around items, an explicit box, clear sectioning, or read the current clipping definition."""
     return await bridge.call("set_section_box", {
         "action": action, **_targets(item_ids, instance_guids, filter, condition_groups, use_current_selection),
         "padding_percent": padding_percent, "min_padding": min_padding, "zoom": zoom,
-        "min": _dump(min), "max": _dump(max), "clip_json": clip_json,
+        "min": _dump(min), "max": _dump(max), "clip_json": clip_json, "max_targets": max_targets,
     })
 
 
@@ -147,7 +151,8 @@ async def audit_model_freshness(
 ) -> dict[str, Any]:
     """For each appended model: loaded file and source file dates, age, units, and flags such as
     'stale' or 'cache_older_than_source' (source saved after the NWC was written: re-export needed)."""
-    return await bridge.call("audit_model_freshness", {"stale_days": stale_days})
+    # Checks each source file on disk; an offline share can take a while (audit M12).
+    return await bridge.call("audit_model_freshness", {"stale_days": stale_days}, long_running=True)
 
 
 @mcp.tool(annotations=READ_ONLY)

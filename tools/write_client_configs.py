@@ -10,6 +10,8 @@ def main() -> None:
     server = str(ROOT / "server" / "server.py")
     claude = {"mcpServers": {"navisworks": {"command": command, "args": [server]}}}
     (ROOT / "claude_config_snippet.json").write_text(json.dumps(claude, indent=2) + "\n", encoding="utf-8")
+    gemini = {"mcpServers": {"navisworks": {"command": command, "args": [server], "timeout": 3600000}}}
+    (ROOT / "gemini_config_snippet.json").write_text(json.dumps(gemini, indent=2) + "\n", encoding="utf-8")
     codex = (
         "[mcp_servers.navisworks]\n"
         f"command = {json.dumps(command, ensure_ascii=False)}\n"

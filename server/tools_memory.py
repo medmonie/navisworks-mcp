@@ -6,23 +6,25 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
 
 from pydantic import Field
 
-from app import DOC_ADDITIVE, DOC_DESTRUCTIVE, READ_ONLY, ConditionGroups, PropertyFilter, _dump, _groups, bridge, mcp
+from paths import check_path
+from app import DOC_ADDITIVE, DOC_DESTRUCTIVE, READ_ONLY, ConditionGroups, PropertyFilter, _targets, bridge, mcp
+
+MAX_TEMPLATE_FILE_BYTES = 8 * 1024 * 1024
+_BLOCKED_LINK_EXTS = frozenset({
+    ".exe", ".bat", ".cmd", ".com", ".ps1", ".vbs", ".vbe", ".js", ".jse",
+    ".wsf", ".wsh", ".msi", ".scr", ".hta", ".lnk", ".pif", ".reg",
+})
 
 CommentStatus = Literal["new", "active", "approved", "resolved"]
 CommentTarget = Literal["viewpoint", "set", "clash_result"]
 LogKind = Literal["note", "decision", "issue", "action", "question", "session"]
 LogStatus = Literal["open", "closed", "info"]
 PropertyValue = str | float | int | bool | None
-
-
-def _targets(item_ids, instance_guids, filter, condition_groups, use_current_selection) -> dict[str, Any]:
-    return {
-        "item_ids": item_ids, "instance_guids": instance_guids, "filter": _dump(filter),
-        "condition_groups": _groups(condition_groups), "use_current_selection": use_current_selection or None,
-    }
 
 
 def _comment_ref(target_kind, guid, path, name, test_name, test_guid, result_guid, result_name) -> dict[str, Any]:
@@ -34,7 +36,7 @@ def _comment_ref(target_kind, guid, path, name, test_name, test_guid, result_gui
 
 # ======================================================================== user properties
 
-@mcp.tool(annotations=DOC_ADDITIVE)
+@mcp.tool(annotations=DOC_DESTRUCTIVE)
 async def set_user_properties(
     properties: Annotated[dict[str, PropertyValue] | None, Field(
         description="{name: value}. Numbers and booleans keep their type; null removes that property. Max 50.")] = None,
@@ -79,7 +81,7 @@ async def get_user_properties(
 
 # ======================================================================== hyperlinks
 
-@mcp.tool(annotations=DOC_ADDITIVE)
+@mcp.tool(annotations=DOC_DESTRUCTIVE)
 async def attach_link(
     url: Annotated[str | None, Field(description="Web link or file path, e.g. an RFI, submittal or document URL.")] = None,
     name: Annotated[str | None, Field(description="Link name shown in Navisworks (default: the URL).")] = None,
@@ -96,6 +98,27 @@ async def attach_link(
 ) -> dict[str, Any]:
     """Attach a hyperlink or label to model items (Navisworks Links), e.g. the RFI that resolves a clash.
     Existing links are kept; the same URL is not added twice."""
+    if not remove_all and kind == "hyperlink" and url is not None and url.strip():
+        raw_url = url.strip()
+        parsed = urlsplit(raw_url)
+        scheme = (parsed.scheme or "").lower()
+        if scheme not in ("http", "https"):
+            if scheme == "file":
+                local_target = f"\\\\{parsed.netloc}{url2pathname(parsed.path)}" if parsed.netloc and parsed.netloc.lower() != "localhost" else url2pathname(parsed.path)
+            elif scheme == "" or len(scheme) == 1:
+                local_target = raw_url
+            else:
+                return {"ok": False, "code": "INVALID_PARAMS",
+                        "error": "Hyperlinks must be http(s) web addresses or allowed local files/folders.",
+                        "hint": "Use kind='label' for other text."}
+            checked, denied = await check_path(bridge, local_target, "attach_link url")
+            if denied:
+                return denied
+            if checked.suffix.lower() in _BLOCKED_LINK_EXTS:
+                return {"ok": False, "code": "INVALID_PARAMS",
+                        "error": f"Executable/script file links ({checked.suffix}) are not allowed.",
+                        "hint": "Link to a document (PDF, image, spreadsheet, web page) instead."}
+            url = str(checked)
     return await bridge.call("attach_link", {
         **_targets(item_ids, instance_guids, filter, condition_groups, use_current_selection),
         "url": url, "name": name, "kind": kind, "remove_all": remove_all, "max_targets": max_targets,
@@ -216,14 +239,18 @@ async def save_document_as(
     confirm: Annotated[bool, Field(description="True only after the user agreed to save.")] = False,
 ) -> dict[str, Any]:
     """Save the open document as a NEW .nwf/.nwd file (Save As) so properties, comments, links and the review log
-    are kept. Never overwrites an existing file or the open file. Navisworks continues on the new file."""
-    return await bridge.call("save_document_as", {"file_path": file_path, "dry_run": dry_run, "confirm": confirm},
+    are kept. Never overwrites an existing file or the open file. Navisworks continues on the new file.
+    Allowed folders: Documents\\NavisworksMcp, the open document's folder, and config.json allowedFolders."""
+    target, denied = await check_path(bridge, file_path, "save_document_as")
+    if denied:
+        return denied
+    return await bridge.call("save_document_as", {"file_path": str(target), "dry_run": dry_run, "confirm": confirm},
                              long_running=True)
 
 
 # ======================================================================== templates
 
-@mcp.tool(annotations=READ_ONLY)
+@mcp.tool(annotations=DOC_ADDITIVE)
 async def export_template(
     file_path: Annotated[str | None, Field(description="Write the template to this .json file. Omit to return it inline.")] = None,
     include_search_sets: bool = True,
@@ -234,24 +261,40 @@ async def export_template(
 ) -> dict[str, Any]:
     """Export search sets and clash tests (type, tolerance, A/B set links) as a portable JSON template, to reuse
     a coordination setup in another project with import_template."""
+    out: Path | None = None
+    if file_path is not None:
+        if not file_path.strip():
+            return {"ok": False, "code": "INVALID_PARAMS", "error": "file_path is empty."}
+        # Authorize and resolve the path BEFORE checking suffix or existence (prevents path-existence oracle
+        # and ensures relative paths are checked under Documents\NavisworksMcp, not CWD).
+        out, denied = await check_path(bridge, file_path, "export_template file_path")
+        if denied:
+            return denied
+        assert out is not None
+        if out.suffix.lower() != ".json":
+            return {"ok": False, "code": "INVALID_PARAMS", "error": "file_path must end with .json."}
+        if out.exists():
+            return {"ok": False, "code": "ALREADY_EXISTS", "error": f"{out} already exists; templates are never overwritten.",
+                    "hint": "Choose a new file name."}
     res = await bridge.call("export_template", {
         "include_search_sets": include_search_sets, "include_selection_sets": include_selection_sets,
         "include_clash_tests": include_clash_tests, "set_folder": set_folder, "test_names": test_names,
     }, long_running=True)
-    if not res.get("ok") or not file_path:
+    if not res.get("ok") or out is None:
         return res
-    out = Path(file_path)
-    if out.suffix.lower() != ".json":
-        return {"ok": False, "code": "INVALID_PARAMS", "error": "file_path must end with .json."}
-    if out.exists():
-        return {"ok": False, "code": "ALREADY_EXISTS", "error": f"{out} already exists; templates are never overwritten.",
-                "hint": "Choose a new file name."}
+    res_data = res.get("result")
+    if not isinstance(res_data, dict) or "template" not in res_data:
+        return {"ok": False, "code": "BRIDGE_ERROR", "error": "The bridge returned no template payload."}
     try:
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(res["result"]["template"], indent=2, ensure_ascii=False), encoding="utf-8")
+        with out.open("x", encoding="utf-8") as f:   # "x": fails if the file appeared in the meantime
+            f.write(json.dumps(res_data["template"], indent=2, ensure_ascii=False))
+    except FileExistsError:
+        return {"ok": False, "code": "ALREADY_EXISTS", "error": f"{out} already exists; templates are never overwritten.",
+                "hint": "Choose a new file name."}
     except OSError as exc:
         return {"ok": False, "code": "WRITE_FAILED", "error": f"Could not write {out}: {exc}"}
-    result = dict(res["result"])
+    result = dict(res_data)
     result.pop("template", None)
     result["file"] = str(out)
     return {"ok": True, "result": result}
@@ -268,13 +311,26 @@ async def import_template(
 ) -> dict[str, Any]:
     """Recreate a template's search sets and clash tests in the open document. Defaults to dry_run: shows what
     will be created and how many items each search set matches here. Does not run the tests."""
+    if file_path is not None and not file_path.strip():
+        file_path = None
     if (file_path is None) == (template is None):
         return {"ok": False, "code": "INVALID_PARAMS", "error": "Pass exactly one of file_path or template."}
-    if file_path:
+    if file_path is not None:
+        source, denied = await check_path(bridge, file_path, "import_template file_path")
+        if denied:
+            return denied
+        assert source is not None
+        if source.suffix.lower() != ".json":
+            return {"ok": False, "code": "INVALID_PARAMS", "error": "file_path must be a .json template written by export_template."}
         try:
-            template = json.loads(Path(file_path).read_text(encoding="utf-8-sig"))
+            if source.stat().st_size > MAX_TEMPLATE_FILE_BYTES:
+                return {"ok": False, "code": "INVALID_TEMPLATE",
+                        "error": f"{source} is larger than {MAX_TEMPLATE_FILE_BYTES // (1024 * 1024)} MB; not a template."}
+            template = json.loads(source.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError) as exc:
-            return {"ok": False, "code": "INVALID_TEMPLATE", "error": f"Could not read {file_path}: {exc}"}
+            return {"ok": False, "code": "INVALID_TEMPLATE", "error": f"Could not read {source}: {exc}"}
+        if not isinstance(template, dict):
+            return {"ok": False, "code": "INVALID_TEMPLATE", "error": f"{source} does not contain a JSON object."}
     return await bridge.call("import_template", {
         "template": template, "on_conflict": on_conflict, "target_folder": target_folder, "dry_run": dry_run,
     }, long_running=True)

@@ -1,5 +1,5 @@
 @echo off
-rem Builds the Navisworks plugin for every installed Navisworks Manage (2027, 2026, 2025) and deploys it as a per-user
+rem Builds the Navisworks plugin for every installed Navisworks Manage (2027, 2026, 2025, 2024) and deploys it as a per-user
 rem Autodesk bundle: %APPDATA%\Autodesk\ApplicationPlugins\NavisworksMcp.bundle   Log: build_result.txt
 rem Needs the .NET SDK (8 or later); the first build downloads one small NuGet package (.NET Framework 4.8 reference
 rem assemblies). Navisworks may stay open: the loaded DLL is moved aside. Restart Navisworks to load the new one.
@@ -14,7 +14,7 @@ dotnet --list-sdks >> "%LOG%" 2>&1
 
 set "FAILED=0"
 set "BUILT=0"
-for %%Y in (2027 2026 2025) do call :build %%Y
+for %%Y in (2027 2026 2025 2024) do call :build %%Y
 
 echo. >> "%LOG%"
 echo ================ bundle >> "%LOG%"

@@ -81,7 +81,7 @@ namespace NavisworksMcp.Handlers
                 { "selected_item_count", doc.CurrentSelection.SelectedItems.Count },
                 { "clash_test_count", clashTests >= 0 ? (object)clashTests : null }
             };
-            info["id_scheme"] = "Item ids are 'm{model}/{childIndex}/...' paths in the Selection Tree; valid until models are appended, removed or reloaded.";
+            info["id_scheme"] = "Item ids are 'm{model}/{childIndex}/...' paths in the Selection Tree; valid until models are appended, removed, reloaded or refreshed (older ids are then refused with STALE_IDS).";
             return info;
         }
     }

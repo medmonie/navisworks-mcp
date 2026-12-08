@@ -26,34 +26,72 @@ namespace NavisworksMcp.Handlers
             return prefix + s;
         }
 
+        private static void ReleaseCom(object o)
+        {
+            try { if (o != null && System.Runtime.InteropServices.Marshal.IsComObject(o)) System.Runtime.InteropServices.Marshal.ReleaseComObject(o); }
+            catch { /* already released */ }
+        }
+
         private sealed class UserTab
         {
             public int Index;  // 1-based among user-defined tabs; 0 = not present
             public List<KeyValuePair<string, object>> Props = new List<KeyValuePair<string, object>>();
         }
 
+        private static Dictionary<string, object> PropsToDict(List<KeyValuePair<string, object>> props)
+        {
+            var d = new Dictionary<string, object>(StringComparer.Ordinal);
+            foreach (var kv in props) d[kv.Key] = ToJson(kv.Value);
+            return d;
+        }
+
         private static UserTab ReadTab(Com.InwGUIPropertyNode2 node, string tab)
         {
             var result = new UserTab();
             int userIndex = 0;
-            foreach (Com.InwGUIAttribute2 attr in node.GUIAttributes())
+            var attrs = node.GUIAttributes();
+            try
             {
-                if (!attr.UserDefined) continue;
-                userIndex++;
-                if (!string.Equals(attr.ClassUserName, tab, StringComparison.OrdinalIgnoreCase)) continue;
-                result.Index = userIndex;
-                foreach (Com.InwOaProperty prop in attr.Properties())
-                    result.Props.Add(new KeyValuePair<string, object>(prop.UserName, prop.value));
-                break;
+                foreach (Com.InwGUIAttribute2 attr in attrs)
+                {
+                    try
+                    {
+                        if (!attr.UserDefined) continue;
+                        userIndex++;
+                        if (!string.Equals(attr.ClassUserName, tab, StringComparison.OrdinalIgnoreCase)) continue;
+                        result.Index = userIndex;
+                        var props = attr.Properties();
+                        try
+                        {
+                            foreach (Com.InwOaProperty prop in props)
+                            {
+                                try { result.Props.Add(new KeyValuePair<string, object>(prop.UserName, prop.value)); }
+                                finally { ReleaseCom(prop); }
+                            }
+                        }
+                        finally { ReleaseCom(props); }
+                        break;
+                    }
+                    finally { ReleaseCom(attr); }
+                }
             }
+            finally { ReleaseCom(attrs); }
             return result;
         }
 
         private static List<string> UserTabNames(Com.InwGUIPropertyNode2 node)
         {
             var names = new List<string>();
-            foreach (Com.InwGUIAttribute2 attr in node.GUIAttributes())
-                if (attr.UserDefined) names.Add(attr.ClassUserName);
+            var attrs = node.GUIAttributes();
+            try
+            {
+                foreach (Com.InwGUIAttribute2 attr in attrs)
+                {
+                    try { if (attr.UserDefined) names.Add(attr.ClassUserName); }
+                    finally { ReleaseCom(attr); }
+                }
+            }
+            finally { ReleaseCom(attrs); }
             return names;
         }
 
@@ -123,8 +161,13 @@ namespace NavisworksMcp.Handlers
             var samples = new List<object>();
             foreach (var item in targets)
             {
+                // COM wrappers are released per item: up to 20,000 items per call (audit M13).
                 var path = ComBridge.ToInwOaPath(item);
-                var node = (Com.InwGUIPropertyNode2)state.GetGUIPropertyNode(path, true);
+                Com.InwGUIPropertyNode2 node = null;
+                Com.InwOaPropertyVec vec = null;
+                try
+                {
+                node = (Com.InwGUIPropertyNode2)state.GetGUIPropertyNode(path, true);
                 var existing = ReadTab(node, tab);
 
                 if (removeTab)
@@ -156,8 +199,8 @@ namespace NavisworksMcp.Handlers
                     samples.Add(new Dictionary<string, object>
                     {
                         { "id", index.IdOf(item) }, { "name", Nw.Name(item) },
-                        { "before", existing.Props.ToDictionary(kv => kv.Key, kv => ToJson(kv.Value)) },
-                        { "after", merged.ToDictionary(kv => kv.Key, kv => ToJson(kv.Value)) }
+                        { "before", PropsToDict(existing.Props) },
+                        { "after", PropsToDict(merged) }
                     });
 
                 if (existing.Index == 0) created++; else updated++;
@@ -168,16 +211,32 @@ namespace NavisworksMcp.Handlers
                     if (existing.Index != 0) node.RemoveUserDefined(existing.Index);
                     continue;
                 }
-                var vec = (Com.InwOaPropertyVec)state.ObjectFactory(Com.nwEObjectType.eObjectType_nwOaPropertyVec, null, null);
-                foreach (var kv in merged)
+                vec = (Com.InwOaPropertyVec)state.ObjectFactory(Com.nwEObjectType.eObjectType_nwOaPropertyVec, null, null);
+                var vecProps = vec.Properties();
+                try
                 {
-                    var prop = (Com.InwOaProperty)state.ObjectFactory(Com.nwEObjectType.eObjectType_nwOaProperty, null, null);
-                    prop.name = InternalName("Mcp_", kv.Key);
-                    prop.UserName = kv.Key;
-                    prop.value = kv.Value;
-                    vec.Properties().Add(prop);
+                    foreach (var kv in merged)
+                    {
+                        var prop = (Com.InwOaProperty)state.ObjectFactory(Com.nwEObjectType.eObjectType_nwOaProperty, null, null);
+                        try
+                        {
+                            prop.name = InternalName("Mcp_", kv.Key);
+                            prop.UserName = kv.Key;
+                            prop.value = kv.Value;
+                            vecProps.Add(prop);
+                        }
+                        finally { ReleaseCom(prop); }
+                    }
                 }
+                finally { ReleaseCom(vecProps); }
                 node.SetUserDefined(existing.Index, tab, InternalName("LcMcp_", tab), vec);
+                }
+                finally
+                {
+                    ReleaseCom(vec);
+                    ReleaseCom(node);
+                    ReleaseCom(path);
+                }
             }
 
             result["tabs_created"] = created;
@@ -205,13 +264,19 @@ namespace NavisworksMcp.Handlers
             var items = new List<object>();
             foreach (var item in targets)
             {
-                var node = (Com.InwGUIPropertyNode2)state.GetGUIPropertyNode(ComBridge.ToInwOaPath(item), true);
+                var path = ComBridge.ToInwOaPath(item);
+                Com.InwGUIPropertyNode2 node = null;
                 var tabs = new Dictionary<string, object>();
-                foreach (var name in UserTabNames(node))
+                try
                 {
-                    if (tab != null && !string.Equals(name, tab, StringComparison.OrdinalIgnoreCase)) continue;
-                    tabs[name] = ReadTab(node, name).Props.ToDictionary(kv => kv.Key, kv => ToJson(kv.Value));
+                    node = (Com.InwGUIPropertyNode2)state.GetGUIPropertyNode(path, true);
+                    foreach (var name in UserTabNames(node))
+                    {
+                        if (tab != null && !string.Equals(name, tab, StringComparison.OrdinalIgnoreCase)) continue;
+                        tabs[name] = PropsToDict(ReadTab(node, name).Props);
+                    }
                 }
+                finally { ReleaseCom(node); ReleaseCom(path); }
                 items.Add(new Dictionary<string, object> { { "id", index.IdOf(item) }, { "name", Nw.Name(item) }, { "user_tabs", tabs } });
             }
             return new Dictionary<string, object> { { "resolution", resolution }, { "items", items } };
@@ -219,22 +284,59 @@ namespace NavisworksMcp.Handlers
 
         // ================================================================== hyperlinks
 
+        private static readonly HashSet<string> BlockedLinkExts = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ".exe", ".bat", ".cmd", ".com", ".ps1", ".vbs", ".vbe", ".js", ".jse",
+            ".wsf", ".wsh", ".msi", ".scr", ".hta", ".lnk", ".pif", ".reg"
+        };
+
         private static List<Dictionary<string, object>> ReadLinks(Com.InwOpState10 state, Com.InwOaPath path, bool includeModel)
         {
             var list = new List<Dictionary<string, object>>();
             Com.InwURLOverride ov = null;
             try { ov = state.GetOverrideURL(path, includeModel); } catch { }
             if (ov == null) return list;
-            foreach (object o in ov.URLs())
+            Com.InwURLColl urls = null;
+            try
             {
-                var u = o as Com.InwURL2;
-                if (u == null) continue;
-                list.Add(new Dictionary<string, object>
+                urls = ov.URLs();
+                foreach (object o in urls)
                 {
-                    { "name", u.name }, { "url", u.URL }, { "category", u.CategoryUserName }
-                });
+                    try
+                    {
+                        var u = o as Com.InwURL2;
+                        if (u == null) continue;
+                        list.Add(new Dictionary<string, object>
+                        {
+                            { "name", u.name }, { "url", u.URL }, { "category", u.CategoryUserName }
+                        });
+                    }
+                    finally { ReleaseCom(o); }
+                }
             }
+            finally { ReleaseCom(urls); ReleaseCom(ov); }
             return list;
+        }
+
+        /// <summary>Hyperlinks open with one click in Navisworks, so only web pages and existing non-executable local
+        /// files/folders are allowed - no other URI schemes (javascript:, file:// to shares, custom protocol handlers). Audit H4.</summary>
+        private static void CheckLinkTarget(string url)
+        {
+            Uri u;
+            if (Uri.TryCreate(url, UriKind.Absolute, out u))
+            {
+                if (u.Scheme == Uri.UriSchemeHttp || u.Scheme == Uri.UriSchemeHttps) return;
+                if (u.IsFile && !u.IsUnc)
+                {
+                    var ext = System.IO.Path.GetExtension(u.LocalPath);
+                    if (!string.IsNullOrEmpty(ext) && BlockedLinkExts.Contains(ext))
+                        throw new RpcException("INVALID_PARAMS", "Executable/script file hyperlinks (" + ext + ") are not allowed.",
+                            "Link to a document (PDF, image, spreadsheet, web page) instead.");
+                    if (System.IO.File.Exists(u.LocalPath) || System.IO.Directory.Exists(u.LocalPath)) return;
+                }
+            }
+            throw new RpcException("INVALID_PARAMS", "Hyperlinks must be http(s) web addresses or existing local files/folders.",
+                "Use kind='label' for other text.");
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
@@ -251,6 +353,7 @@ namespace NavisworksMcp.Handlers
                 if (string.IsNullOrWhiteSpace(url)) throw new RpcException("INVALID_PARAMS", "url is required (or remove_all=true).");
                 if (kind != "hyperlink" && kind != "label") throw new RpcException("INVALID_PARAMS", "kind must be 'hyperlink' or 'label'.");
                 if (string.IsNullOrWhiteSpace(name)) name = url;
+                if (kind == "hyperlink") CheckLinkTarget(url);
             }
 
             var notFound = new List<string>();
@@ -273,39 +376,65 @@ namespace NavisworksMcp.Handlers
             int added = 0, skipped = 0;
             foreach (var item in targets)
             {
-                var col = new ModelItemCollection();
-                col.Add(item);
-                var sel = ComBridge.ToInwOpSelection(col);
-                if (remove)
-                {
-                    state.OverrideURLReset(sel);
-                    added++;
-                    continue;
-                }
-                var path = ComBridge.ToInwOaPath(item);
+                var col = Nw.ToCollection(new[] { item });
+                Com.InwOpSelection sel = null;
+                Com.InwOaPath path = null;
                 Com.InwURLOverride existing = null;
-                try { existing = state.GetOverrideURL(path, false); } catch { }
-
-                var ov = (Com.InwURLOverride)state.ObjectFactory(Com.nwEObjectType.eObjectType_nwURLOverride, null, null);
-                bool duplicate = false;
-                if (existing != null)
-                    foreach (object o in existing.URLs())
+                Com.InwURLOverride ov = null;
+                Com.InwURLColl ovUrls = null;
+                Com.InwURL2 link = null;
+                try
+                {
+                    sel = ComBridge.ToInwOpSelection(col);
+                    if (remove)
                     {
-                        var u = o as Com.InwURL2;
-                        if (u == null) continue;
-                        if (string.Equals(u.URL, url, StringComparison.OrdinalIgnoreCase)) duplicate = true;
-                        ov.URLs().Add(u.Copy());
+                        state.OverrideURLReset(sel);
+                        added++;
+                        continue;
                     }
-                if (duplicate) { skipped++; continue; }
+                    path = ComBridge.ToInwOaPath(item);
+                    try { existing = state.GetOverrideURL(path, false); } catch { }
 
-                var link = (Com.InwURL2)state.ObjectFactory(Com.nwEObjectType.eObjectType_nwURL, null, null);
-                link.name = name;
-                link.URL = url;
-                if (kind == "label") link.SetCategory("Label", "LcOaURLCategoryTag");
-                else link.SetCategory("Hyperlink", "LcOaURLCategoryHyperlink");
-                ov.URLs().Add(link);
-                state.SetOverrideURL(sel, ov);
-                added++;
+                    ov = (Com.InwURLOverride)state.ObjectFactory(Com.nwEObjectType.eObjectType_nwURLOverride, null, null);
+                    ovUrls = ov.URLs();
+                    bool duplicate = false;
+                    if (existing != null)
+                    {
+                        var exUrls = existing.URLs();
+                        try
+                        {
+                            foreach (object o in exUrls)
+                            {
+                                object copied = null;
+                                try
+                                {
+                                    var u = o as Com.InwURL2;
+                                    if (u == null) continue;
+                                    if (string.Equals(u.URL, url, StringComparison.OrdinalIgnoreCase)) duplicate = true;
+                                    copied = u.Copy();
+                                    ovUrls.Add(copied);
+                                }
+                                finally { ReleaseCom(copied); ReleaseCom(o); }
+                            }
+                        }
+                        finally { ReleaseCom(exUrls); }
+                    }
+                    if (duplicate) { skipped++; continue; }
+
+                    link = (Com.InwURL2)state.ObjectFactory(Com.nwEObjectType.eObjectType_nwURL, null, null);
+                    link.name = name;
+                    link.URL = url;
+                    if (kind == "label") link.SetCategory("Label", "LcOaURLCategoryTag");
+                    else link.SetCategory("Hyperlink", "LcOaURLCategoryHyperlink");
+                    ovUrls.Add(link);
+                    state.SetOverrideURL(sel, ov);
+                    added++;
+                }
+                finally
+                {
+                    ReleaseCom(link); ReleaseCom(ovUrls); ReleaseCom(ov);
+                    ReleaseCom(existing); ReleaseCom(path); ReleaseCom(sel);
+                }
             }
             result[remove ? "items_cleared" : "links_added"] = added;
             result["already_linked"] = skipped;
@@ -325,7 +454,10 @@ namespace NavisworksMcp.Handlers
             var items = new List<object>();
             foreach (var item in targets)
             {
-                var links = ReadLinks(state, ComBridge.ToInwOaPath(item), includeModel);
+                var path = ComBridge.ToInwOaPath(item);
+                List<Dictionary<string, object>> links;
+                try { links = ReadLinks(state, path, includeModel); }
+                finally { ReleaseCom(path); }
                 if (links.Count == 0 && p.Bool("only_with_links", true)) continue;
                 items.Add(new Dictionary<string, object> { { "id", index.IdOf(item) }, { "name", Nw.Name(item) }, { "links", links } });
             }

@@ -32,6 +32,11 @@ namespace NavisworksMcp
             return Create().Serialize(value);
         }
 
+        public static object DeserializeAny(string text)
+        {
+            return Create().DeserializeObject(text);
+        }
+
         public static Dictionary<string, object> ParseObject(string text)
         {
             object o;
@@ -92,10 +97,26 @@ namespace NavisworksMcp
         {
             var v = Raw(key);
             if (v == null) return def;
+            if (v is bool)
+                throw new RpcException("INVALID_PARAMS", "Parameter '" + key + "' must be an integer.");
             int i;
             try
             {
-                i = Convert.ToInt32(v, CultureInfo.InvariantCulture);
+                if (v is double || v is float || v is decimal)
+                {
+                    var d = Convert.ToDouble(v, CultureInfo.InvariantCulture);
+                    if (double.IsNaN(d) || double.IsInfinity(d) || Math.Truncate(d) != d || d < int.MinValue || d > int.MaxValue)
+                        throw new RpcException("INVALID_PARAMS", "Parameter '" + key + "' must be an integer.");
+                    i = (int)d;
+                }
+                else
+                {
+                    i = Convert.ToInt32(v, CultureInfo.InvariantCulture);
+                }
+            }
+            catch (RpcException)
+            {
+                throw;
             }
             catch
             {
@@ -111,14 +132,20 @@ namespace NavisworksMcp
         {
             var v = Raw(key);
             if (v == null) return null;
+            if (v is bool)
+                throw new RpcException("INVALID_PARAMS", "Parameter '" + key + "' must be a number.");
+            double d;
             try
             {
-                return Convert.ToDouble(v, CultureInfo.InvariantCulture);
+                d = Convert.ToDouble(v, CultureInfo.InvariantCulture);
             }
             catch
             {
                 throw new RpcException("INVALID_PARAMS", "Parameter '" + key + "' must be a number.");
             }
+            if (double.IsNaN(d) || double.IsInfinity(d))
+                throw new RpcException("INVALID_PARAMS", "Parameter '" + key + "' must be a finite number.");
+            return d;
         }
 
         public bool Bool(string key, bool def)

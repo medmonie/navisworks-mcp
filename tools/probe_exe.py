@@ -51,6 +51,12 @@ async def probe(command: list[str], env: dict, out_dir: Path) -> list[str]:
             print("server:", init.serverInfo.name, init.serverInfo.version, "protocol", init.protocolVersion)
             if init.serverInfo.version != catalog.BRIDGE_VERSION:
                 problems.append(f"server reports {init.serverInfo.version}, sources are {catalog.BRIDGE_VERSION}")
+            # One release number for server and plugin (cleanup: it lives in catalog.py and the .csproj).
+            import re as _re
+            csproj = (ROOT / "plugin" / "NavisworksMcpPlugin.csproj").read_text(encoding="utf-8")
+            m = _re.search(r"<Version>([^<]+)</Version>", csproj)
+            if not m or m.group(1).strip() != catalog.BRIDGE_VERSION:
+                problems.append(f"plugin .csproj Version {m.group(1) if m else '?'} differs from catalog.py {catalog.BRIDGE_VERSION}")
             tools = {t.name for t in (await session.list_tools()).tools}
             print("tools:", len(tools))
             if tools != EXPECTED_TOOLS:
@@ -84,6 +90,15 @@ async def probe(command: list[str], env: dict, out_dir: Path) -> list[str]:
             print("export_clash_report:", text[:160].replace("\n", " "))
             if not list(out_dir.glob("*.html")) or not list(out_dir.glob("*.csv")):
                 problems.append("export_clash_report wrote no HTML/CSV")
+            else:
+                html = sorted(out_dir.glob("*.html"))[-1].read_text(encoding="utf-8")
+                if "data:image/png;base64," not in html:
+                    problems.append("export_clash_report: the snapshot file was not embedded in the HTML")
+                if html.count("Clash3") < 1:
+                    problems.append("export_clash_report: not every row reached the report")
+            leftovers = list((Path(tempfile.gettempdir()) / "NavisworksMcp").glob("report-*"))
+            if leftovers:
+                problems.append(f"export_clash_report left temporary snapshot folders: {leftovers[:2]}")
 
             csv_text = "Activity ID,Activity Name,Start,Finish,Zone Set\nA100,Slab L1,04/01/2027,15/01/2027,Zones/L1\n"
             r = await session.call_tool("create_tasks_from_csv", {"csv_text": csv_text, "date_format": "dd/MM/yyyy"})
@@ -127,7 +142,7 @@ def main() -> int:
         out_dir = Path(tmp) / "reports"
         fake = subprocess.Popen([sys.executable, str(ROOT / "tests" / "fake_bridge.py"), str(cfg_dir)],
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        env = {**os.environ, "NAVISWORKS_MCP_CONFIG": str(cfg_dir / "config.json")}
+        env = {**os.environ, "NAVISWORKS_MCP_CONFIG": str(cfg_dir / "config.json"), "NAVISWORKS_MCP_ALLOWED_DIRS": tmp}
         try:
             for _ in range(100):
                 if (cfg_dir / "config.json").exists():

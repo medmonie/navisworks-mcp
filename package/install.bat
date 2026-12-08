@@ -1,6 +1,6 @@
 @echo off
 rem Navisworks MCP bridge installer. Installs the plugin bundle (for every Navisworks Manage release it was built for),
-rem the MCP server (a single exe, no Python needed), and adds "navisworks" to Claude Desktop and Codex / ChatGPT desktop.
+rem the MCP server (a single exe, no Python needed), and adds "navisworks" to Claude Desktop, Codex / ChatGPT desktop, and Gemini CLI / Antigravity.
 setlocal
 cd /d "%~dp0"
 set "LOG=%~dp0install_result.txt"
@@ -48,9 +48,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-ChildItem -LiteralPa
 
 rem ---------------------------------------------------------------- plugin bundle (per user, no admin rights)
 set "FOUNDNW="
-for %%Y in (2025 2026 2027) do if exist "C:\Program Files\Autodesk\Navisworks Manage %%Y\Roamer.exe" call set "FOUNDNW=%%FOUNDNW%% %%Y"
+for %%Y in (2024 2025 2026 2027) do if exist "C:\Program Files\Autodesk\Navisworks Manage %%Y\Roamer.exe" call set "FOUNDNW=%%FOUNDNW%% %%Y"
 if not defined FOUNDNW (
-  echo No Navisworks Manage 2025-2027 found on this PC. Install it, then run install.bat again.
+  echo No Navisworks Manage 2024-2027 found on this PC. Install it, then run install.bat again.
   echo RESULT=FAILED: no Navisworks Manage >> "%LOG%"
   if not defined NO_PAUSE pause
   exit /b 1
@@ -79,6 +79,7 @@ copy /y "navisworks-mcp-server.exe" "%SRV%\" >> "%LOG%" 2>&1 || (
 set "EXE=%SRV%\navisworks-mcp-server.exe"
 echo SERVER %EXE% >> "%LOG%"
 > "%SRV%\claude_desktop_config_snippet.json" echo { "mcpServers": { "navisworks": { "command": "%EXE:\=\\%" } } }
+> "%SRV%\gemini_config_snippet.json" echo { "mcpServers": { "navisworks": { "command": "%EXE:\=\\%", "timeout": 3600000 } } }
 > "%SRV%\codex_mcp_config_snippet.toml" echo [mcp_servers.navisworks]
 >> "%SRV%\codex_mcp_config_snippet.toml" echo command = "%EXE:\=\\%"
 >> "%SRV%\codex_mcp_config_snippet.toml" echo startup_timeout_sec = 30
@@ -97,7 +98,7 @@ echo CLIENTS exit %CRC% >> "%LOG%"
 if not "%CRC%"=="0" (
   echo.
   echo Some MCP client settings could not be changed ^(see above^). Add the navisworks entry by hand:
-  echo   %SRV%\claude_desktop_config_snippet.json shows it.
+  echo   Snippets saved in %SRV%\ ^(claude_desktop_config_snippet.json, codex_mcp_config_snippet.toml, gemini_config_snippet.json^).
   echo NOTE: MCP client settings not ^(all^) changed >> "%LOG%"
 )
 echo RESULT=OK >> "%LOG%"
@@ -109,9 +110,9 @@ echo   Plugin: %BUNDLE%   (Navisworks Manage%FOUNDNW%)
 echo   Server: %EXE%
 echo.
 echo Next:
-echo   1. Fully quit Claude Desktop (tray icon ^> Quit) and start it again.
+echo   1. Restart your MCP client (Claude Desktop: tray icon ^> Quit, then reopen; Gemini CLI / Codex / Antigravity: start a new session).
 echo   2. Start Navisworks Manage and open a model. The bridge starts by itself (Tool add-ins tab ^> MCP Bridge shows status).
-echo   3. Ask Claude: "Ping Navisworks and tell me which model is open."
+echo   3. Ask Claude, ChatGPT/Codex or Gemini: "Ping Navisworks and tell me which model is open."
 if not defined NO_PAUSE pause
 exit /b 0
 

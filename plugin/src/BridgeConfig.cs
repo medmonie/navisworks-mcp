@@ -20,6 +20,7 @@ namespace NavisworksMcp
         public int LongOperationTimeoutMs = 900000;
         public int MaxRequestBytes = 1048576;
         public string Token;
+        private Dictionary<string, object> _extra;
 
         public static string Dir
         {
@@ -41,7 +42,11 @@ namespace NavisworksMcp
             {
                 try
                 {
-                    var p = new Params(Json.ParseObject(File.ReadAllText(FilePath, Encoding.UTF8)));
+                    var raw = Json.ParseObject(File.ReadAllText(FilePath, Encoding.UTF8));
+                    // kept for Save(): keys this class does not manage, such as "allowedFolders" (read by the MCP server)
+                    cfg._extra = new Dictionary<string, object>(StringComparer.Ordinal);
+                    foreach (var kv in raw) cfg._extra[kv.Key] = kv.Value;
+                    var p = new Params(raw);
                     cfg.Port = p.Int("port", cfg.Port, 1024, 65535);
                     cfg.AutoStart = p.Bool("autoStart", cfg.AutoStart);
                     cfg.UiTimeoutMs = p.Int("uiTimeoutMs", cfg.UiTimeoutMs, 1000, 600000);
@@ -73,20 +78,38 @@ namespace NavisworksMcp
 
         public void Save()
         {
-            var d = new Dictionary<string, object>
+            // Preserve user-configured keys (e.g. "allowedFolders") while updating the 6 bridge settings.
+            var d = new Dictionary<string, object>(StringComparer.Ordinal);
+            if (_extra != null)
             {
-                { "port", Port },
-                { "autoStart", AutoStart },
-                { "uiTimeoutMs", UiTimeoutMs },
-                { "longOperationTimeoutMs", LongOperationTimeoutMs },
-                { "maxRequestBytes", MaxRequestBytes },
-                { "token", Token }
-            };
+                var managed = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    "port", "autoStart", "uiTimeoutMs", "longOperationTimeoutMs", "maxRequestBytes", "token"
+                };
+                foreach (var kv in _extra)
+                    if (!managed.Contains(kv.Key)) d[kv.Key] = kv.Value;
+            }
+            d["port"] = Port;
+            d["autoStart"] = AutoStart;
+            d["uiTimeoutMs"] = UiTimeoutMs;
+            d["longOperationTimeoutMs"] = LongOperationTimeoutMs;
+            d["maxRequestBytes"] = MaxRequestBytes;
+            d["token"] = Token;
+
             Directory.CreateDirectory(Dir);
-            var tmp = FilePath + ".tmp";
-            File.WriteAllText(tmp, Json.Serialize(d), new UTF8Encoding(false));
-            if (File.Exists(FilePath)) File.Delete(FilePath);
-            File.Move(tmp, FilePath);
+            var tmp = FilePath + "." + Guid.NewGuid().ToString("N").Substring(0, 8) + ".tmp";
+            try
+            {
+                File.WriteAllText(tmp, Json.Serialize(d), new UTF8Encoding(false));
+                // Replace in one step: the MCP server re-reads this file on every call and must never find it missing.
+                if (File.Exists(FilePath)) File.Replace(tmp, FilePath, null);
+                else File.Move(tmp, FilePath);
+            }
+            catch
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                throw;
+            }
         }
 
         private static string NewToken()

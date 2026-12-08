@@ -30,7 +30,7 @@ namespace NavisworksMcp.Handlers
             foreach (SavedItem it in items)
             {
                 var name = string.IsNullOrEmpty(it.DisplayName) ? "(unnamed)" : it.DisplayName;
-                var path = parentPath == null ? name : parentPath + "/" + name;
+                var path = NamePath.Join(parentPath, name);
                 list.Add(new SavedEntry { Item = it, Path = path, Depth = depth, Parent = parent, Index = index });
                 var group = it as GroupItem;
                 if (group != null && it.IsGroup && !IsLeafGroup(it)) Walk(group.Children, group, path, depth + 1, list);
@@ -66,8 +66,7 @@ namespace NavisworksMcp.Handlers
             IEnumerable<SavedEntry> q = all;
             if (folder != null)
             {
-                var prefix = folder.TrimEnd('/') + "/";
-                q = q.Where(e => e.Path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
+                q = q.Where(e => NamePath.IsAtOrUnder(e.Path, folder) && !NamePath.Same(e.Path, folder));
             }
             if (viewpointsOnly) q = q.Where(e => e.Item is SavedViewpoint);
             var filtered = q.ToList();
@@ -114,6 +113,21 @@ namespace NavisworksMcp.Handlers
             };
         }
 
+        /// <summary>
+        /// One set from a single reference: path (either escaping form), then GUID, then a unique name. A name shared by
+        /// several sets returns null with the candidates in 'ambiguous' (cleanup: one lookup instead of three copies).
+        /// </summary>
+        internal static SavedEntry FindSet(List<SavedEntry> entries, string reference, out List<SavedEntry> ambiguous)
+        {
+            ambiguous = null;
+            var hit = entries.FirstOrDefault(e => NamePath.Same(e.Path, reference))
+                      ?? entries.FirstOrDefault(e => string.Equals(e.Item.Guid.ToString(), reference, StringComparison.OrdinalIgnoreCase));
+            if (hit != null) return hit;
+            var byName = entries.Where(e => string.Equals(e.Item.DisplayName, reference, StringComparison.OrdinalIgnoreCase)).ToList();
+            if (byName.Count > 1) { ambiguous = byName; return null; }
+            return byName.FirstOrDefault();
+        }
+
         /// <summary>Find exactly one saved item by guid, full path or name (name must be unambiguous).</summary>
         internal static SavedEntry FindOne(List<SavedEntry> entries, Params p, string what)
         {
@@ -129,8 +143,8 @@ namespace NavisworksMcp.Handlers
             }
             if (path != null)
             {
-                var e = entries.FirstOrDefault(x => string.Equals(x.Path, path.Trim('/'), StringComparison.OrdinalIgnoreCase));
-                if (e == null) throw new RpcException("NOT_FOUND", "No " + what + " at path '" + path + "'.", "Paths look like 'Folder/Sub/Name'.");
+                var e = entries.FirstOrDefault(x => NamePath.Same(x.Path, path));
+                if (e == null) throw new RpcException("NOT_FOUND", "No " + what + " at path '" + path + "'.", "Paths look like 'Folder/Sub/Name'; a '/' inside a name is written '\\/'.");
                 return e;
             }
             if (name != null)

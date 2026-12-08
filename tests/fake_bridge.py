@@ -31,13 +31,30 @@ def handle(method: str, p: dict) -> dict:
     if method == "run_clash_test" and not p.get("confirm"):
         return {"ok": False, "code": "CONFIRMATION_REQUIRED", "error": "needs confirm", "hint": "confirm=true"}
     if method == "get_clash_report_data":
+        # Like the plugin since 1.4: 3 rows, paged by offset/limit; image_output="files" writes the snapshot to
+        # %TEMP%\\NavisworksMcp\\report-*\\ and returns its path instead of base64.
+        total, off, lim = 3, int(p.get("offset") or 0), int(p.get("limit") or 20000)
+        rows = [{"name": f"Clash{i + 1}", "status": "new", "distance": -0.05, "grid_location": "C-4 : Level 03",
+                 "item1": {"name": "Duct", "path": "m0 > Duct"}, "item2": {"name": "Beam", "path": "m1 > Beam"}}
+                for i in range(total)][off:off + lim]
+        folder = None
+        if p.get("include_images", True) and rows and off == 0:
+            if p.get("image_output") == "files":
+                import base64, tempfile, uuid
+                folder = Path(tempfile.gettempdir()) / "NavisworksMcp" / f"report-{uuid.uuid4().hex}"
+                folder.mkdir(parents=True)
+                (folder / "clash_0000.png").write_bytes(base64.b64decode(PNG))
+                rows[0]["image_file"] = str(folder / "clash_0000.png")
+            else:
+                rows[0]["image_base64"] = PNG
+            rows[0]["image_mime"] = "image/png"
         return {"ok": True, "result": {
-            "test": {"name": p.get("test_name") or "Fake test", "total": 1, "new": 1, "test_type": "Hard", "tolerance": 0.01},
-            "document": "Fake.nwf", "document_units": "Meters", "generated": "now", "result_count": 1, "truncated": False,
-            "images_captured": 1, "image_legend": "Item 1 red, Item 2 green",
-            "results": [{"name": "Clash1", "status": "new", "distance": -0.05, "grid_location": "C-4 : Level 03",
-                         "item1": {"name": "Duct", "path": "m0 > Duct"}, "item2": {"name": "Beam", "path": "m1 > Beam"},
-                         "image_base64": PNG, "image_mime": "image/png"}]}}
+            "test": {"name": p.get("test_name") or "Fake test", "total": total, "new": total, "test_type": "Hard", "tolerance": 0.01},
+            "document": "Fake.nwf", "document_units": "Meters", "generated": "now", "result_count": len(rows), "truncated": False,
+            "total_results": total, "offset": off, "has_more": off + len(rows) < total,
+            "image_folder": str(folder) if folder else None,
+            "images_captured": 1 if folder or (rows and off == 0) else 0, "image_legend": "Item 1 red, Item 2 green",
+            "results": rows}}
     if method == "list_timeliner_tasks":
         return {"ok": True, "result": {"task_total": 2, "has_more": False, "tasks": [
             {"name": "Phase 1", "depth": 0, "task_type": "Construct", "planned_start": "2027-01-04", "planned_end": "2027-02-01"},

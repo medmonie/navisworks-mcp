@@ -1,6 +1,6 @@
 @echo off
-rem Removes the Navisworks MCP bridge: the plugin bundle, the server, and the "navisworks" entry of Claude Desktop and
-rem Codex (their other servers and settings are kept; each file is backed up first).
+rem Removes the Navisworks MCP bridge: the plugin bundle, the server, and the "navisworks" entry of Claude Desktop,
+rem Codex / ChatGPT desktop, and Gemini CLI / Antigravity (their other servers and settings are kept; each file is backed up first).
 setlocal
 cd /d "%~dp0"
 tasklist /fi "imagename eq Roamer.exe" | find /i "Roamer.exe" >nul && (echo Close Navisworks first, then run uninstall.bat again. & pause & exit /b 1)
@@ -17,8 +17,8 @@ set "TOOL=%~dp0navisworks-mcp-server.exe"
 if not exist "%TOOL%" set "TOOL=%LOCALAPPDATA%\NavisworksMcpBridge\navisworks-mcp-server.exe"
 if exist "%TOOL%" "%TOOL%" --remove-clients
 set "SRV=%LOCALAPPDATA%\NavisworksMcpBridge"
-del /q "%SRV%\navisworks-mcp-server.exe" "%SRV%\claude_desktop_config_snippet.json" "%SRV%\codex_mcp_config_snippet.toml" 2>nul
+del /q "%SRV%\navisworks-mcp-server.exe" "%SRV%\claude_desktop_config_snippet.json" "%SRV%\codex_mcp_config_snippet.toml" "%SRV%\gemini_config_snippet.json" 2>nul
 echo.
 echo Uninstalled. Bridge settings and log stay in %LOCALAPPDATA%\NavisworksMcp (delete the folder if not needed).
-echo Restart Claude Desktop. In ChatGPT desktop, remove the navisworks server under Settings ^> MCP servers if listed.
+echo Restart Claude Desktop / Gemini / Antigravity. In ChatGPT desktop, remove the navisworks server under Settings ^> MCP servers if listed.
 pause

@@ -21,15 +21,36 @@ namespace NavisworksMcp.Handlers
             var models = new List<object>();
             var counts = new Dictionary<string, int> { { "ok", 0 }, { "stale", 0 }, { "cache_older_than_source", 0 }, { "not_accessible", 0 } };
 
+            // File checks run off the UI thread, in parallel, with one overall deadline: an offline network share
+            // cannot freeze Navisworks (audit M12). Unfinished checks are reported as timed out.
+            var paths = new List<string>();
+            for (int i = 0; i < doc.Models.Count; i++)
+            {
+                paths.Add(doc.Models[i].FileName);
+                paths.Add(doc.Models[i].SourceFileName);
+            }
+            if (!string.IsNullOrEmpty(doc.FileName)) paths.Add(doc.FileName);
+            var checks = paths.Where(x => !string.IsNullOrEmpty(x)).Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(x => x, x => System.Threading.Tasks.Task.Run(() => FileFacts(x, now)), StringComparer.OrdinalIgnoreCase);
+            try { System.Threading.Tasks.Task.WaitAll(checks.Values.ToArray(), FileCheckDeadlineMs); } catch (AggregateException) { }
+            Func<string, Dictionary<string, object>> facts = path =>
+            {
+                System.Threading.Tasks.Task<Dictionary<string, object>> t;
+                if (string.IsNullOrEmpty(path) || !checks.TryGetValue(path, out t)) return FileFacts(null, now);
+                if (t.Status == System.Threading.Tasks.TaskStatus.RanToCompletion) return new Dictionary<string, object>(t.Result);
+                return new Dictionary<string, object> { { "path", path }, { "exists", false }, { "timed_out", true } };
+            };
+
             for (int i = 0; i < doc.Models.Count; i++)
             {
                 var m = doc.Models[i];
-                var cache = FileFacts(m.FileName, now);
-                var source = string.Equals(m.SourceFileName, m.FileName, StringComparison.OrdinalIgnoreCase) ? null : FileFacts(m.SourceFileName, now);
+                var cache = facts(m.FileName);
+                var source = string.Equals(m.SourceFileName, m.FileName, StringComparison.OrdinalIgnoreCase) ? null : facts(m.SourceFileName);
 
                 var flags = new List<string>();
                 string status = "ok";
-                if (!(bool)cache["exists"]) { status = "not_accessible"; flags.Add("loaded file not found on disk/network"); }
+                if (cache.ContainsKey("timed_out")) { status = "not_accessible"; flags.Add("file check timed out after " + FileCheckDeadlineMs / 1000 + " s (network share not responding?)"); }
+                else if (!(bool)cache["exists"]) { status = "not_accessible"; flags.Add("loaded file not found on disk/network"); }
                 else if ((double)cache["age_days"] > staleDays) { status = "stale"; flags.Add("older than " + staleDays + " days"); }
                 if (source != null && (bool)source["exists"] && (bool)cache["exists"] &&
                     (DateTime)source["_t"] > ((DateTime)cache["_t"]).AddMinutes(1))
@@ -55,7 +76,7 @@ namespace NavisworksMcp.Handlers
                 });
             }
 
-            var docFile = string.IsNullOrEmpty(doc.FileName) ? null : FileFacts(doc.FileName, now);
+            var docFile = string.IsNullOrEmpty(doc.FileName) ? null : facts(doc.FileName);
             if (docFile != null) docFile.Remove("_t");
             return new Dictionary<string, object>
             {
@@ -68,6 +89,8 @@ namespace NavisworksMcp.Handlers
             };
         }
 
+        private const int FileCheckDeadlineMs = 8000;
+
         private static Dictionary<string, object> FileFacts(string path, DateTime now)
         {
             var d = new Dictionary<string, object> { { "path", path } };
@@ -75,7 +98,8 @@ namespace NavisworksMcp.Handlers
             try { exists = !string.IsNullOrEmpty(path) && File.Exists(path); } catch { }
             d["exists"] = exists;
             if (!exists) return d;
-            var t = File.GetLastWriteTime(path);
+            DateTime t;
+            try { t = File.GetLastWriteTime(path); } catch { d["exists"] = false; return d; }
             d["_t"] = t;
             d["last_write"] = t.ToString("yyyy-MM-dd HH:mm");
             d["age_days"] = Math.Round((now - t).TotalDays, 1);
@@ -117,6 +141,7 @@ namespace NavisworksMcp.Handlers
             if (groupBy == "property" && gp == null)
                 throw new RpcException("INVALID_PARAMS", "group_by='property' needs group_property {category, property}.");
             string gCat = gp != null ? gp.RequireStr("category") : null, gProp = gp != null ? gp.RequireStr("property") : null;
+            bool gInternal = gp != null && (gp.Str("match_by", "display_name") ?? "") == "internal_name";
 
             // Scope: filter / condition groups, else every item under scope_item_id (or all models).
             IEnumerable<ModelItem> scopeItems;
@@ -138,6 +163,10 @@ namespace NavisworksMcp.Handlers
             {
                 if (scanned >= cap) { truncated = true; break; }
                 scanned++;
+                // A geometry item ("Solid", a material name) carries only Item/Material/Geometry tabs; the Element /
+                // IFC / user tabs are on the element it belongs to. Look on the item first, then up to that element,
+                // otherwise every element property is reported missing on every geometry item.
+                var element = Nw.ElementOf(item);
                 string key = "all";
                 if (groupBy == "model")
                 {
@@ -152,14 +181,14 @@ namespace NavisworksMcp.Handlers
                 }
                 else if (groupBy == "property")
                 {
-                    var g = Nw.FindProperty(item, gCat, gProp, false);
+                    var g = Nw.FindPropertyUp(item, element, gCat, gProp, gInternal);
                     key = g != null ? (Nw.Display(g.Value) ?? "(empty)") : "(no " + gProp + ")";
                 }
 
                 foreach (var c in checks)
                 {
                     c.Checked++;
-                    var prop = Nw.FindProperty(item, c.Category, c.Property, c.Internal);
+                    var prop = Nw.FindPropertyUp(item, element, c.Category, c.Property, c.Internal);
                     bool missing = prop == null || (emptyIsMissing && string.IsNullOrWhiteSpace(Nw.Display(prop.Value)));
                     int[] bucket;
                     if (!c.ByGroup.TryGetValue(key, out bucket)) { bucket = new int[2]; c.ByGroup[key] = bucket; }

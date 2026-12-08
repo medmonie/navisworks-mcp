@@ -37,7 +37,9 @@ namespace NavisworksMcp.Handlers
             new[] { Api + "Selection", "CopyFrom" },
             new[] { Api + "Comment", ".ctor" },
             new[] { Api + "CommentCollection", ".ctor", "Add" },
-            new[] { Api + "Assignee", ".ctor", "DisplayName" },
+#if !NAVISWORKS2024
+            new[] { Api + "Assignee", ".ctor", "DisplayName" },   // 2024: plain strings (see Compat.cs)
+#endif
             new[] { Parts + "DocumentModels", "SetHidden", "ResetAllHidden", "OverridePermanentColor", "OverridePermanentTransparency" },
             new[] { Api + "ModelItem", "BoundingBox" },
             new[] { Api + "SavedItem", "CreateCopy", "Comments" },

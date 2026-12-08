@@ -50,10 +50,45 @@ def _element_html(e: dict[str, Any] | None, item: tuple[str, str, str]) -> str:
     return "<br>".join(parts)
 
 
+def _csv_cell(v: Any) -> Any:
+    """Neutralize spreadsheet formula injection on untrusted model strings while keeping numeric values intact."""
+    if not isinstance(v, str) or not v:
+        return v
+    if v[0] in ("=", "+", "-", "@", "\t", "\r"):
+        try:
+            float(v)
+            return v
+        except ValueError:
+            return "'" + v
+    return v
+
+
+def _csv_row(values: list[Any]) -> list[Any]:
+    return [_csv_cell(v) for v in values]
+
+
+def _unique_stem(out_dir: Path, base: str, suffixes: list[str]) -> str:
+    """Avoid silently overwriting reports generated within the same second."""
+    stem = base
+    n = 1
+    while any((out_dir / f"{stem}{suf}").exists() for suf in suffixes):
+        n += 1
+        stem = f"{base}_{n}"
+    return stem
+
+
+def _num(v: Any) -> str:
+    try:
+        return f"{float(v):.4g}"
+    except (TypeError, ValueError):
+        return str(v or "")
+
+
 def write_reports(data: dict[str, Any], formats: list[str], out_dir: Path) -> dict[str, str]:
     out_dir.mkdir(parents=True, exist_ok=True)
     test = data.get("test", {})
-    stem = f"{_safe(test.get('name', 'clash'))}_{datetime.now():%Y%m%d-%H%M}"
+    base = f"{_safe(test.get('name', 'clash'))}_{datetime.now():%Y%m%d-%H%M%S}"
+    stem = _unique_stem(out_dir, base, [f".{fmt}" for fmt in formats])
     paths: dict[str, str] = {}
     rows = data.get("results", [])
 
@@ -69,9 +104,9 @@ def write_reports(data: dict[str, Any], formats: list[str], out_dir: Path) -> di
             for r in rows:
                 c = r.get("center") or {}
                 i1, i2 = _item(r.get("item1")), _item(r.get("item2"))
-                w.writerow([r.get("name"), r.get("status"), r.get("distance"), r.get("grid_location"), r.get("group"),
-                            r.get("assigned_to"), r.get("description"), c.get("x"), c.get("y"), c.get("z"),
-                            *i1, *i2, r.get("guid"), *_element(r.get("element1")), *_element(r.get("element2"))])
+                w.writerow(_csv_row([r.get("name"), r.get("status"), r.get("distance"), r.get("grid_location"), r.get("group"),
+                                     r.get("assigned_to"), r.get("description"), c.get("x"), c.get("y"), c.get("z"),
+                                     *i1, *i2, r.get("guid"), *_element(r.get("element1")), *_element(r.get("element2"))]))
         paths["csv"] = str(p)
 
     if "html" in formats:
@@ -82,7 +117,8 @@ def write_reports(data: dict[str, Any], formats: list[str], out_dir: Path) -> di
         for r in rows:
             img = ""
             if r.get("image_base64"):
-                img = f'<img src="data:{r.get("image_mime", "image/jpeg")};base64,{r["image_base64"]}" alt="{e(r.get("name", ""))}">'
+                mime = r.get("image_mime") if r.get("image_mime") in ("image/jpeg", "image/png") else "image/jpeg"
+                img = f'<img src="data:{mime};base64,{e(str(r["image_base64"]))}" alt="{e(str(r.get("name", "")))}">'
             i1, i2 = _item(r.get("item1")), _item(r.get("item2"))
             body.append(
                 "<tr>"
@@ -106,7 +142,7 @@ td.img img{{width:320px;border:1px solid #d0d7de}} small{{color:#57606a}}
 </style></head><body>
 <h1>{e(test.get('name', 'Clash report'))}</h1>
 <div class="meta">{e(str(data.get('document', '')))} · generated {e(str(data.get('generated', '')))} ·
-type {e(str(test.get('test_type', '')))} · tolerance {e(str(round(test.get('tolerance') or 0, 4)))} {e(str(data.get('document_units', '')))}<br>
+type {e(str(test.get('test_type', '')))} · tolerance {e(_num(test.get('tolerance')))} {e(str(data.get('document_units', '')))}<br>
 {e(counts)} · {len(rows)} results in this report{' (truncated)' if data.get('truncated') else ''} ·
 {e(str(data.get('image_legend', '')))}</div>
 <table><tr><th>View</th><th>Clash</th><th>Item 1</th><th>Item 2</th><th>Assigned / notes</th></tr>
@@ -122,7 +158,8 @@ def write_4d_report(title: str, tasks: dict[str, Any], links: dict[str, Any], un
                     unattached_rows: list[dict[str, Any]], out_dir: Path) -> dict[str, str]:
     """4D QA report: task issues + unscheduled geometry summary (HTML) and the detail rows (two CSVs)."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    stem = f"{_safe(title)}_4D_QA_{datetime.now():%Y%m%d-%H%M}"
+    base = f"{_safe(title)}_4D_QA_{datetime.now():%Y%m%d-%H%M%S}"
+    stem = _unique_stem(out_dir, base, [".html", "_task_issues.csv", "_unscheduled_items.csv"])
     e = html.escape
     paths: dict[str, str] = {}
     issues = links.get("issues", [])
@@ -133,7 +170,7 @@ def write_4d_report(title: str, tasks: dict[str, Any], links: dict[str, Any], un
         w = csv.writer(f)
         w.writerow(["Issue", "Task", "Index path", "Display id", "Detail"])
         for i in issues:
-            w.writerow([i.get("issue"), i.get("task"), i.get("index_path"), i.get("display_id"), i.get("detail")])
+            w.writerow(_csv_row([i.get("issue"), i.get("task"), i.get("index_path"), i.get("display_id"), i.get("detail")]))
     paths["task_issues_csv"] = str(p)
 
     p = out_dir / f"{stem}_unscheduled_items.csv"
@@ -141,20 +178,30 @@ def write_4d_report(title: str, tasks: dict[str, Any], links: dict[str, Any], un
         w = csv.writer(f)
         w.writerow(["Item", "Path", "Item id", "Instance GUID"])
         for r in unattached_rows:
-            w.writerow([r.get("name"), r.get("path"), r.get("id"), r.get("instance_guid") or r.get("guid")])
+            w.writerow(_csv_row([r.get("name"), r.get("path"), r.get("id"), r.get("instance_guid") or r.get("guid")]))
     paths["unscheduled_csv"] = str(p)
 
     counts = links.get("issue_counts", {}) or {}
-    count_rows = "".join(f"<tr><td>{e(str(k))}</td><td>{v}</td></tr>" for k, v in sorted(counts.items(), key=lambda kv: -kv[1]))
+    def _sort_count(kv: tuple[str, Any]) -> float:
+        try:
+            return -float(kv[1])
+        except (TypeError, ValueError):
+            return 0.0
+    def _depth(raw: Any) -> int:
+        try:
+            return max(0, min(20, int(raw or 0)))
+        except (TypeError, ValueError):
+            return 0
+    count_rows = "".join(f"<tr><td>{e(str(k))}</td><td>{e(str(v))}</td></tr>" for k, v in sorted(counts.items(), key=_sort_count))
     issue_rows = "".join(
         f"<tr><td>{e(str(i.get('issue')))}</td><td>{e(str(i.get('task') or ''))}</td>"
         f"<td>{e(str(i.get('display_id') or ''))}</td><td>{e(str(i.get('detail') or ''))}</td></tr>" for i in issues[:1000])
     summary_rows = "".join(
-        f"<tr><td>{e(str(s.get('group')))}</td><td>{s.get('count')}</td></tr>" for s in unattached.get("summary", []))
+        f"<tr><td>{e(str(s.get('group')))}</td><td>{e(str(s.get('count', '')))}</td></tr>" for s in unattached.get("summary", []))
     task_rows = "".join(
-        f"<tr><td>{'&nbsp;' * 4 * int(t.get('depth') or 0)}{e(str(t.get('name')))}</td><td>{e(str(t.get('display_id') or ''))}</td>"
+        f"<tr><td>{'&nbsp;' * 4 * _depth(t.get('depth'))}{e(str(t.get('name')))}</td><td>{e(str(t.get('display_id') or ''))}</td>"
         f"<td>{e(str(t.get('task_type') or ''))}</td><td>{e(str(t.get('planned_start') or ''))}</td><td>{e(str(t.get('planned_end') or ''))}</td>"
-        f"<td>{e(str(t.get('attached_to') or t.get('attached') or ''))}</td><td>{t.get('attached_item_count', '')}</td></tr>"
+        f"<td>{e(str(t.get('attached_to') or t.get('attached') or ''))}</td><td>{e(str(t.get('attached_item_count', '')))}</td></tr>"
         for t in tasks.get("tasks", []))
     doc = f"""<!DOCTYPE html><html><head><meta charset="utf-8"><title>4D QA - {e(title)}</title>
 <style>
@@ -165,10 +212,10 @@ th,td{{border-bottom:1px solid #d0d7de;padding:6px 8px;vertical-align:top;text-a
 </style></head><body>
 <h1>4D QA - {e(title)}</h1>
 <div class="meta">generated {datetime.now():%Y-%m-%d %H:%M} · facts from the TimeLiner schedule and model; no sequencing judgement</div>
-<div><span class="kpi"><b>{tasks.get('task_total', 0)}</b>tasks</span>
+<div><span class="kpi"><b>{e(str(tasks.get('task_total', 0)))}</b>tasks</span>
 <span class="kpi"><b>{len(issues)}</b>task issues</span>
-<span class="kpi"><b>{unattached.get('unattached_items', 0)}</b>unscheduled geometry items</span>
-<span class="kpi"><b>{unattached.get('attached_percent', 0)}%</b>geometry scheduled</span></div>
+<span class="kpi"><b>{e(str(unattached.get('unattached_items', 0)))}</b>unscheduled geometry items</span>
+<span class="kpi"><b>{e(str(unattached.get('attached_percent', 0)))}%</b>geometry scheduled</span></div>
 <h2>Task issues by type</h2><table><tr><th>Issue</th><th>Count</th></tr>{count_rows or '<tr><td colspan=2>None</td></tr>'}</table>
 <h2>Unscheduled geometry by location</h2><table><tr><th>Group</th><th>Items</th></tr>{summary_rows or '<tr><td colspan=2>None</td></tr>'}</table>
 <h2>Task issues</h2><table><tr><th>Issue</th><th>Task</th><th>Id</th><th>Detail</th></tr>{issue_rows or '<tr><td colspan=4>None</td></tr>'}</table>
